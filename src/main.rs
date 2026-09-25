@@ -481,6 +481,8 @@ fn handle_key(
                         settings.prefetch_max_pages,
                     );
                 }
+            } else {
+                app.page_comments(true);
             }
         }
         KeyAction::PrevPage => {
@@ -497,6 +499,8 @@ fn handle_key(
                         settings.prefetch_max_pages,
                     );
                 }
+            } else {
+                app.page_comments(false);
             }
         }
         KeyAction::CycleFeed => {
@@ -594,42 +598,44 @@ fn apply_comments_load_results(app: &mut App, comments_rx: &Receiver<CommentsLoa
     loop {
         match comments_rx.try_recv() {
             Ok(loaded) => {
-                let expected = app.pending_comment_story_id.as_deref();
-                if expected != Some(loaded.short_id.as_str()) {
-                    continue;
-                }
-                match loaded.result {
-                    Ok(detail) => {
-                        let comments_len = detail.comments.len();
-                        match loaded.stage {
-                            CommentsLoadStage::Partial => {
-                                app.load_comments_partial(detail);
-                                app.status = format!(
-                                    "{} comments loaded in {}ms (loading more...)",
-                                    comments_len, loaded.elapsed_ms
-                                );
-                            }
-                            CommentsLoadStage::Final => {
-                                let short_id = loaded.short_id.clone();
-                                cache::save_comments_to_disk_bg(short_id.clone(), &detail);
-                                app.cache_story_detail(short_id.clone(), detail.clone());
-                                track_recent_story(app, &short_id);
-                                app.load_comments_detail(detail);
-                                app.last_comments_load_ms = Some(loaded.elapsed_ms);
-                                app.status = format!(
-                                    "{} comments loaded in {}ms",
-                                    comments_len, loaded.elapsed_ms
-                                );
-                            }
-                        }
+                let CommentsLoadResult {
+                    short_id,
+                    stage,
+                    result,
+                    elapsed_ms,
+                } = loaded;
+                let is_current = app.pending_comment_story_id.as_deref() == Some(short_id.as_str());
+                match (is_current, stage, result) {
+                    // Cancelled load (user pressed Esc): still cache the final
+                    // data so re-entering the story is a cache hit, but never
+                    // touch the UI.
+                    (false, CommentsLoadStage::Final, Ok(detail)) => {
+                        cache::save_comments_to_disk_bg(short_id.clone(), &detail);
+                        app.cache_story_detail(short_id, detail);
                     }
-                    Err(error_message) => match loaded.stage {
-                        CommentsLoadStage::Partial => {}
-                        CommentsLoadStage::Final => {
-                            app.clear_comments_loading();
-                            app.status = format!("Error fetching comments: {}", error_message);
-                        }
-                    },
+                    (true, CommentsLoadStage::Partial, Ok(detail)) => {
+                        let comments_len = detail.comments.len();
+                        app.load_comments_partial(&short_id, detail);
+                        app.status = format!(
+                            "{} comments loaded in {}ms (loading more...)",
+                            comments_len, elapsed_ms
+                        );
+                    }
+                    (true, CommentsLoadStage::Final, Ok(detail)) => {
+                        let comments_len = detail.comments.len();
+                        cache::save_comments_to_disk_bg(short_id.clone(), &detail);
+                        app.cache_story_detail(short_id.clone(), detail.clone());
+                        track_recent_story(app, &short_id);
+                        app.load_comments_detail(&short_id, detail);
+                        app.last_comments_load_ms = Some(elapsed_ms);
+                        app.status =
+                            format!("{} comments loaded in {}ms", comments_len, elapsed_ms);
+                    }
+                    (true, CommentsLoadStage::Final, Err(error_message)) => {
+                        app.clear_comments_loading();
+                        app.status = format!("Error fetching comments: {}", error_message);
+                    }
+                    _ => {}
                 }
             }
             Err(TryRecvError::Empty) => break,
@@ -961,7 +967,7 @@ fn open_comments(
     };
     if let Some(detail) = app.cached_story_detail(&short_id) {
         track_recent_story(app, &short_id);
-        app.load_comments_detail(detail);
+        app.load_comments_detail(&short_id, detail);
         app.status = format!("{} comments (cached)", app.comments.len());
         return;
     }

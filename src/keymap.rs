@@ -128,6 +128,8 @@ impl Keymap {
                 KeyCode::Char('k') | KeyCode::Up => Some(KeyAction::MoveUp),
                 KeyCode::Char('g') | KeyCode::Home => Some(KeyAction::JumpTop),
                 KeyCode::Char('G') | KeyCode::End => Some(KeyAction::JumpBottom),
+                KeyCode::Char(']') | KeyCode::PageDown => Some(KeyAction::NextPage),
+                KeyCode::Char('[') | KeyCode::PageUp => Some(KeyAction::PrevPage),
                 KeyCode::Char('r') | KeyCode::F(5) => Some(KeyAction::Refresh),
                 KeyCode::Char('c') => Some(KeyAction::OpenCommentPermalink),
                 KeyCode::Char('z') => Some(KeyAction::ToggleCommentCollapse),
@@ -164,6 +166,8 @@ impl Keymap {
                 KeyCode::Up => Some(KeyAction::MoveUp),
                 KeyCode::Home => Some(KeyAction::JumpTop),
                 KeyCode::End => Some(KeyAction::JumpBottom),
+                KeyCode::PageDown => Some(KeyAction::NextPage),
+                KeyCode::PageUp => Some(KeyAction::PrevPage),
                 KeyCode::Char('r') | KeyCode::F(5) => Some(KeyAction::Refresh),
                 KeyCode::Char('c') => Some(KeyAction::OpenCommentPermalink),
                 KeyCode::Char('z') => Some(KeyAction::ToggleCommentCollapse),
@@ -213,5 +217,40 @@ mod tests {
             Some(KeyAction::JumpTop)
         );
         assert_eq!(map.action_for(KeyContext::List, KeyCode::Char('g')), None);
+    }
+
+    #[test]
+    fn comments_context_maps_paging_keys() {
+        let vim = Keymap::new(KeymapPreset::Vim);
+        assert_eq!(
+            vim.action_for(KeyContext::Comments, KeyCode::Char(']')),
+            Some(KeyAction::NextPage)
+        );
+        assert_eq!(
+            vim.action_for(KeyContext::Comments, KeyCode::Char('[')),
+            Some(KeyAction::PrevPage)
+        );
+        assert_eq!(
+            vim.action_for(KeyContext::Comments, KeyCode::PageDown),
+            Some(KeyAction::NextPage)
+        );
+        assert_eq!(
+            vim.action_for(KeyContext::Comments, KeyCode::PageUp),
+            Some(KeyAction::PrevPage)
+        );
+
+        let plain = Keymap::new(KeymapPreset::Plain);
+        assert_eq!(
+            plain.action_for(KeyContext::Comments, KeyCode::PageDown),
+            Some(KeyAction::NextPage)
+        );
+        assert_eq!(
+            plain.action_for(KeyContext::Comments, KeyCode::PageUp),
+            Some(KeyAction::PrevPage)
+        );
+        assert_eq!(
+            plain.action_for(KeyContext::Comments, KeyCode::Char(']')),
+            None
+        );
     }
 }

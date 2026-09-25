@@ -204,8 +204,8 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
 
     if app.comments_loading && app.comments.is_empty() {
         let msg = format!("{} Loading comments...", app.spinner_char());
-        let loading = Paragraph::new(msg)
-            .block(Block::default().borders(Borders::ALL).title(title));
+        let loading =
+            Paragraph::new(msg).block(Block::default().borders(Borders::ALL).title(title));
         f.render_widget(loading, area);
         return;
     }
@@ -220,8 +220,13 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
         .max(1) as usize;
     app.ensure_wrapped_comments(inner_width, MAX_THREAD_INDENT_LEVEL);
 
-    let (display_indices, display_position) = app.comment_display_data();
-    if display_indices.is_empty() {
+    let content_height = area.height.saturating_sub(2) as usize;
+    app.sync_comments_viewport(content_height);
+
+    let Some(layout) = app.comment_layout() else {
+        return;
+    };
+    if layout.spans.is_empty() {
         let msg = if app.active_search.is_some() {
             "No matching comments for current search."
         } else {
@@ -233,8 +238,10 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
         f.render_widget(empty, area);
         return;
     }
-    let mut items = Vec::with_capacity(display_indices.len());
-    for &actual_index in &display_indices {
+
+    let mut lines: Vec<Line> = Vec::with_capacity(layout.total_lines);
+    for span in &layout.spans {
+        let actual_index = span.index;
         let c = &app.comments[actual_index];
         let depth_indent = DEPTH_INDENTS[c.depth.min(MAX_THREAD_INDENT_LEVEL)];
         let depth_prefix = if c.depth == 0 { "" } else { "\u{21B3} " };
@@ -311,26 +318,42 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
             body_lines
         };
 
-        let mut lines = vec![header];
-        lines.extend(body_lines);
-        lines.push(Line::from(""));
+        let mut block = vec![header];
+        block.extend(body_lines);
+        block.push(Line::from(""));
         if selected {
-            for line in lines.iter_mut() {
+            for line in block.iter_mut() {
                 line.style = line.style.bg(palette.selected_bg);
             }
         }
-        items.push(ListItem::new(lines));
+        lines.append(&mut block);
     }
 
-    let list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
-    let mut state = ListState::default();
-    state.select(display_position);
-    f.render_stateful_widget(list, area, &mut state);
+    let total = lines.len();
+    let start = app
+        .comments_scroll()
+        .min(total.saturating_sub(content_height.max(1)));
+    let end = (start + content_height).min(total);
+    let window: Vec<Line> = lines.drain(start..end).collect();
 
-    if has_scrollbar && !display_indices.is_empty() {
-        let mut scrollbar_state = ScrollbarState::new(display_indices.len())
-            .position(display_position.unwrap_or(0))
-            .viewport_content_length(area.height.saturating_sub(2).max(1) as usize);
+    let block = Block::default().borders(Borders::ALL).title(title);
+    if content_height > 0 {
+        // Ratatui never clears the buffer; stale rows would linger when
+        // scrolling back up from the end of the content.
+        f.render_widget(
+            Clear,
+            area.inner(Margin {
+                vertical: 1,
+                horizontal: 1,
+            }),
+        );
+    }
+    f.render_widget(Paragraph::new(window).block(block), area);
+
+    if has_scrollbar && total > 0 {
+        let mut scrollbar_state = ScrollbarState::new(total)
+            .position(start)
+            .viewport_content_length(content_height.max(1));
         f.render_stateful_widget(
             Scrollbar::new(ScrollbarOrientation::VerticalRight),
             area.inner(Margin {
@@ -348,7 +371,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
             "j/k move \u{2022} enter=comments \u{2022} o=open link \u{2022} tab=switch feed \u{2022} [ ] pgup/pgdn=page \u{2022} r F5=refresh \u{2022} m=mode \u{2022} ? F1=help \u{2022} q=quit"
         }
         View::Comments => {
-            "j/k move • /=search • n=next match • H=high-score • z=collapse • c=comment link • b=open thread • esc=back"
+            "j/k move • [ ] pgup/pgdn=page • /=search • n=next match • H=high-score • z=collapse • c=comment link • b=open thread • esc=back"
         }
     }
     .to_string();
@@ -421,7 +444,7 @@ fn draw_help_overlay(f: &mut Frame, palette: &Palette) {
     f.render_widget(Clear, f.area());
 
     let area = centered_rect(80, 70, f.area());
-    let help = "Help\n\nList: j/k/arrows, g/G/Home/End, Tab, r/F5, [/] PageUp/PageDown, Enter\nComments: j/k/arrows, g/G/Home/End, / F3=search, n F4=next, H high-score, z collapse, c permalink\nGlobal: o open story, b open thread, m toggle mode, p profiling, ? F1=help, q quit, Esc back";
+    let help = "Help\n\nList: j/k/arrows, g/G/Home/End, Tab, r/F5, [/] PageUp/PageDown, Enter\nComments: j/k/arrows, g/G/Home/End, [/] PageUp/PageDown=page, / F3=search, n F4=next, H high-score, z collapse, c permalink\nGlobal: o open story, b open thread, m toggle mode, p profiling, ? F1=help, q quit, Esc back";
     let panel = Paragraph::new(help).block(
         Block::default()
             .title(" Keybindings ")

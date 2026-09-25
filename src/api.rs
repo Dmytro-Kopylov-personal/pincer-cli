@@ -5,7 +5,8 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 
-const USER_AGENT: &str = "pincer-cli (terminal news client; https://github.com/Dmytro-Kopylov-personal/pincer-cli)";
+const USER_AGENT: &str =
+    "pincer-cli (terminal news client; https://github.com/Dmytro-Kopylov-personal/pincer-cli)";
 const HN_PAGE_SIZE: usize = 25;
 static HTTP_CLIENT: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
 static API_RUNTIME_CONFIG: Mutex<ApiRuntimeConfig> = Mutex::new(ApiRuntimeConfig {
@@ -48,10 +49,7 @@ pub fn set_runtime_config(config: ApiRuntimeConfig) {
 }
 
 fn runtime_config() -> ApiRuntimeConfig {
-    API_RUNTIME_CONFIG
-        .lock()
-        .map(|c| *c)
-        .unwrap_or_default()
+    API_RUNTIME_CONFIG.lock().map(|c| *c).unwrap_or_default()
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]

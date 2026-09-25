@@ -54,6 +54,55 @@ struct FeedState {
     selected: usize,
 }
 
+/// One comment block inside the flattened line list of the comments pane.
+/// A block is: 1 header line + `body` body lines + 1 trailing blank line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommentSpan {
+    pub index: usize,
+    pub start: usize,
+    pub body: usize,
+}
+
+impl CommentSpan {
+    /// Header + body lines (no trailing blank).
+    #[must_use]
+    pub fn content_lines(&self) -> usize {
+        self.body + 1
+    }
+
+    /// Header + body + trailing blank.
+    #[must_use]
+    pub fn block_lines(&self) -> usize {
+        self.body + 2
+    }
+
+    /// First line after this block's content (the separator line index).
+    #[must_use]
+    pub fn content_end(&self) -> usize {
+        self.start + self.body + 1
+    }
+}
+
+/// Flattened geometry of the comments pane, in filtered display order.
+pub struct CommentLayout {
+    pub spans: Vec<CommentSpan>,
+    pub selected: Option<usize>,
+    pub total_lines: usize,
+}
+
+impl CommentLayout {
+    /// Comment whose content covers `line`; a separator line belongs to the
+    /// following comment.
+    #[must_use]
+    pub fn span_at(&self, line: usize) -> Option<CommentSpan> {
+        self.spans
+            .iter()
+            .copied()
+            .find(|s| s.content_end() > line)
+            .or_else(|| self.spans.last().copied())
+    }
+}
+
 pub struct App {
     pub feed: Feed,
     pub page: u32,
@@ -66,6 +115,9 @@ pub struct App {
     pub comment_selected: usize,
     pub comments_loading: bool,
     pub pending_comment_story_id: Option<String>,
+    comment_story_id: Option<String>,
+    comments_scroll: usize,
+    comments_viewport_height: usize,
     pending_stories_request_id: u64,
     comments_cache: HashMap<String, StoryDetail>,
     comments_cache_order: VecDeque<String>,
@@ -108,6 +160,9 @@ impl App {
             comment_selected: 0,
             comments_loading: false,
             pending_comment_story_id: None,
+            comment_story_id: None,
+            comments_scroll: 0,
+            comments_viewport_height: 0,
             pending_stories_request_id: 0,
             comments_cache: HashMap::new(),
             comments_cache_order: VecDeque::new(),
@@ -147,6 +202,21 @@ impl App {
     #[must_use]
     pub fn selected_comment(&self) -> Option<&Comment> {
         self.comments.get(self.comment_selected)
+    }
+
+    #[must_use]
+    pub fn comments_scroll(&self) -> usize {
+        self.comments_scroll
+    }
+
+    #[must_use]
+    pub fn comments_viewport_height(&self) -> usize {
+        self.comments_viewport_height
+    }
+
+    #[must_use]
+    pub fn comment_story_id(&self) -> Option<&str> {
+        self.comment_story_id.as_deref()
     }
 
     #[must_use]
@@ -200,25 +270,98 @@ impl App {
                 }
                 self.selected = idx as usize;
             }
-            View::Comments => {
-                let filtered = self.filtered_comment_indices();
-                if filtered.is_empty() {
-                    return;
-                }
-                let pos = filtered
-                    .iter()
-                    .position(|&i| i == self.comment_selected)
-                    .unwrap_or(0) as i32;
-                let mut new_pos = pos + delta;
-                if new_pos < 0 {
-                    new_pos = 0;
-                }
-                if new_pos >= filtered.len() as i32 {
-                    new_pos = filtered.len() as i32 - 1;
-                }
-                self.comment_selected = filtered[new_pos as usize];
-            }
+            View::Comments => self.move_comment_selection(delta),
         }
+        self.needs_redraw = true;
+    }
+
+    fn hop_comment(&mut self, delta: i32) {
+        let filtered = self.filtered_comment_indices();
+        if filtered.is_empty() {
+            return;
+        }
+        let pos = filtered
+            .iter()
+            .position(|&i| i == self.comment_selected)
+            .unwrap_or(0) as i32;
+        let mut new_pos = pos + delta;
+        if new_pos < 0 {
+            new_pos = 0;
+        }
+        if new_pos >= filtered.len() as i32 {
+            new_pos = filtered.len() as i32 - 1;
+        }
+        self.comment_selected = filtered[new_pos as usize];
+    }
+
+    /// Pager-style movement: when the selected comment is taller than the
+    /// viewport, first scroll within it line by line; only when its content is
+    /// exhausted does the selection move to the adjacent comment.
+    fn move_comment_selection(&mut self, delta: i32) {
+        if delta == 0 {
+            return;
+        }
+        let Some(layout) = self.comment_layout() else {
+            self.hop_comment(delta);
+            self.reconcile_comments_scroll();
+            return;
+        };
+        let v = self.comments_viewport_height;
+        let Some(pos) = layout.selected else {
+            self.hop_comment(delta);
+            self.reconcile_comments_scroll();
+            return;
+        };
+        if v == 0 || delta.unsigned_abs() != 1 {
+            self.hop_comment(delta);
+            self.reconcile_comments_scroll();
+            return;
+        }
+        let sel = layout.spans[pos];
+        if delta > 0 {
+            if sel.content_end() > self.comments_scroll + v {
+                self.comments_scroll =
+                    (self.comments_scroll + 1).min(layout.total_lines.saturating_sub(v));
+                return;
+            }
+            self.hop_comment(1);
+        } else {
+            if sel.start < self.comments_scroll {
+                self.comments_scroll -= 1;
+                return;
+            }
+            self.hop_comment(-1);
+        }
+        self.reconcile_comments_scroll();
+    }
+
+    /// Page by one viewport within the selected comment, advancing to the
+    /// comment that covers the new window top once the block is passed.
+    pub fn page_comments(&mut self, forward: bool) {
+        let v = self.comments_viewport_height;
+        let step: i32 = if forward { 1 } else { -1 };
+        let Some(layout) = self.comment_layout() else {
+            self.hop_comment(step);
+            self.reconcile_comments_scroll();
+            self.needs_redraw = true;
+            return;
+        };
+        if v == 0 {
+            self.hop_comment(step);
+            self.reconcile_comments_scroll();
+            self.needs_redraw = true;
+            return;
+        }
+        let max_scroll = layout.total_lines.saturating_sub(v);
+        self.comments_scroll = if forward {
+            (self.comments_scroll + v).min(max_scroll)
+        } else {
+            self.comments_scroll.saturating_sub(v)
+        };
+        if let Some(span) = layout.span_at(self.comments_scroll) {
+            self.comment_selected = span.index;
+        }
+        self.reconcile_comments_scroll();
         self.needs_redraw = true;
     }
 
@@ -229,6 +372,7 @@ impl App {
                 if let Some(first) = self.filtered_comment_indices().first().copied() {
                     self.comment_selected = first;
                 }
+                self.reconcile_comments_scroll();
             }
         }
         self.needs_redraw = true;
@@ -245,6 +389,7 @@ impl App {
                 if let Some(last) = self.filtered_comment_indices().last().copied() {
                     self.comment_selected = last;
                 }
+                self.reconcile_comments_scroll();
             }
         }
         self.needs_redraw = true;
@@ -414,13 +559,28 @@ impl App {
         self.pending_comment_story_id = None;
     }
 
+    /// Records the story the comments pane belongs to. Returns true when the
+    /// story changed, in which case per-story state (selection, scroll, search,
+    /// collapses) is reset.
+    fn adopt_comments_story(&mut self, short_id: &str) -> bool {
+        if self.comment_story_id.as_deref() == Some(short_id) {
+            return false;
+        }
+        self.comment_story_id = Some(short_id.to_string());
+        self.comment_selected = 0;
+        self.comments_scroll = 0;
+        self.active_search = None;
+        self.search_input.clear();
+        self.collapsed_comment_ids.clear();
+        true
+    }
+
     pub fn begin_comments_loading(&mut self, story_short_id: String, loading_title: String) {
         self.comments_loading = true;
-        self.pending_comment_story_id = Some(story_short_id);
+        self.pending_comment_story_id = Some(story_short_id.clone());
+        self.adopt_comments_story(&story_short_id);
         self.story_detail_title = loading_title;
         self.comments.clear();
-        self.comment_selected = 0;
-        self.collapsed_comment_ids.clear();
         self.clear_wrapped_comments();
         self.flow = AppFlowState::Comments;
         self.status = String::from("Loading comments...");
@@ -429,11 +589,13 @@ impl App {
         self.needs_redraw = true;
     }
 
-    pub fn load_comments_detail(&mut self, detail: StoryDetail) {
+    pub fn load_comments_detail(&mut self, short_id: &str, detail: StoryDetail) {
+        self.adopt_comments_story(short_id);
         self.story_detail_title = detail.title;
         self.comments = detail.comments;
-        self.comment_selected = 0;
-        self.collapsed_comment_ids.clear();
+        self.comment_selected = self
+            .comment_selected
+            .min(self.comments.len().saturating_sub(1));
         self.clear_wrapped_comments();
         self.flow = AppFlowState::Comments;
         self.clear_comments_loading();
@@ -443,7 +605,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    pub fn load_comments_partial(&mut self, detail: StoryDetail) {
+    pub fn load_comments_partial(&mut self, short_id: &str, detail: StoryDetail) {
+        self.adopt_comments_story(short_id);
         let previous_selected = self.comment_selected;
         self.story_detail_title = detail.title;
         self.comments = detail.comments;
@@ -528,6 +691,83 @@ impl App {
         self.wrapped_comments = self.comments.iter().map(compute_one).collect();
     }
 
+    /// Line geometry of the filtered comments. Returns None while the wrap
+    /// cache is stale (comments changed since the last ensure_wrapped_comments).
+    #[must_use]
+    pub fn comment_layout(&mut self) -> Option<CommentLayout> {
+        if self.wrapped_comments_width.is_none()
+            || self.wrapped_comments.len() != self.comments.len()
+        {
+            return None;
+        }
+        let indices = self.filtered_comment_indices();
+        let mut spans = Vec::with_capacity(indices.len());
+        let mut start = 0;
+        let mut selected = None;
+        for (pos, &i) in indices.iter().enumerate() {
+            let collapsed = self
+                .comments
+                .get(i)
+                .is_some_and(|c| self.collapsed_comment_ids.contains(&c.short_id));
+            let body = if collapsed {
+                1
+            } else {
+                self.wrapped_comments.get(i).map_or(0, Vec::len)
+            };
+            if i == self.comment_selected {
+                selected = Some(pos);
+            }
+            spans.push(CommentSpan {
+                index: i,
+                start,
+                body,
+            });
+            start += body + 2;
+        }
+        Some(CommentLayout {
+            spans,
+            selected,
+            total_lines: start,
+        })
+    }
+
+    /// Stores the pane's content height (set by the renderer every frame) and
+    /// keeps the scroll window anchored to the selected comment.
+    pub fn sync_comments_viewport(&mut self, content_height: usize) {
+        self.comments_viewport_height = content_height;
+        self.reconcile_comments_scroll();
+    }
+
+    /// Clamps the scroll window so the selected comment stays visible. Runs
+    /// inside draw, so it must not request a redraw.
+    fn reconcile_comments_scroll(&mut self) {
+        let Some(layout) = self.comment_layout() else {
+            return;
+        };
+        let v = self.comments_viewport_height;
+        if v == 0 {
+            self.comments_scroll = 0;
+            return;
+        }
+        let max_scroll = layout.total_lines.saturating_sub(v);
+        self.comments_scroll = self.comments_scroll.min(max_scroll);
+
+        let Some(pos) = layout.selected else { return };
+        let sel = layout.spans[pos];
+        let content = sel.content_lines();
+        if content > v {
+            // Taller than the pane: keep the window inside this comment,
+            // top-anchored the moment it becomes selected.
+            let lo = sel.start.min(max_scroll);
+            let hi = (sel.start + content - v).min(max_scroll);
+            self.comments_scroll = self.comments_scroll.clamp(lo, hi);
+        } else if sel.start < self.comments_scroll {
+            self.comments_scroll = sel.start;
+        } else if sel.content_end() > self.comments_scroll + v {
+            self.comments_scroll = sel.content_end() - v;
+        }
+    }
+
     #[must_use]
     pub fn comment_display_data(&mut self) -> (Vec<usize>, Option<usize>) {
         let indices = self.filtered_comment_indices();
@@ -543,6 +783,7 @@ impl App {
         if !self.collapsed_comment_ids.remove(&short_id) {
             self.collapsed_comment_ids.insert(short_id);
         }
+        self.reconcile_comments_scroll();
         self.comments_version = self.comments_version.wrapping_add(1);
         self.needs_redraw = true;
     }
@@ -574,6 +815,7 @@ impl App {
         if let Some(first) = self.filtered_comment_indices().first().copied() {
             self.comment_selected = first;
         }
+        self.reconcile_comments_scroll();
         self.needs_redraw = true;
     }
 
@@ -598,6 +840,7 @@ impl App {
             .unwrap_or(0);
         let next_pos = (current_pos + 1) % filtered.len();
         self.comment_selected = filtered[next_pos];
+        self.reconcile_comments_scroll();
         self.needs_redraw = true;
     }
 
@@ -623,6 +866,7 @@ impl App {
                 .unwrap_or(false)
             {
                 self.comment_selected = idx;
+                self.reconcile_comments_scroll();
                 self.needs_redraw = true;
                 return true;
             }
@@ -645,6 +889,9 @@ impl App {
 
     pub fn return_to_list(&mut self) {
         self.flow = AppFlowState::List;
+        // Cancel any in-flight comments load so late results are dropped
+        // instead of yanking the user back into the comments view.
+        self.clear_comments_loading();
         self.needs_redraw = true;
     }
 
@@ -994,18 +1241,21 @@ mod tests {
     fn partial_comments_keep_loading_until_finalized() {
         let mut app = App::new();
         app.begin_comments_loading("s1".to_string(), "story".to_string());
-        app.load_comments_partial(StoryDetail {
-            title: "story".to_string(),
-            url: "https://example.com".to_string(),
-            comments: vec![Comment {
-                short_id: "c1".to_string(),
-                comment_plain: "hello".to_string(),
-                score: 0,
-                depth: 0,
-                commenting_user: "u1".to_string(),
-                is_deleted: false,
-            }],
-        });
+        app.load_comments_partial(
+            "s1",
+            StoryDetail {
+                title: "story".to_string(),
+                url: "https://example.com".to_string(),
+                comments: vec![Comment {
+                    short_id: "c1".to_string(),
+                    comment_plain: "hello".to_string(),
+                    score: 0,
+                    depth: 0,
+                    commenting_user: "u1".to_string(),
+                    is_deleted: false,
+                }],
+            },
+        );
 
         assert!(app.comments_loading);
         assert_eq!(app.comments.len(), 1);
@@ -1034,62 +1284,67 @@ mod tests {
     fn partial_comments_preserve_selection_when_comments_grow() {
         let mut app = App::new();
         app.begin_comments_loading("s1".to_string(), "story".to_string());
-        app.load_comments_partial(StoryDetail {
-            title: "story".to_string(),
-            url: "https://example.com".to_string(),
-            comments: vec![
-                Comment {
-                    short_id: "c1".to_string(),
-                    comment_plain: "one".to_string(),
-                    score: 0,
-                    depth: 0,
-                    commenting_user: "u1".to_string(),
-                    is_deleted: false,
-                },
-                Comment {
-                    short_id: "c2".to_string(),
-                    comment_plain: "two".to_string(),
-                    score: 0,
-                    depth: 0,
-                    commenting_user: "u2".to_string(),
-                    is_deleted: false,
-                },
-            ],
-        });
+        app.load_comments_partial(
+            "s1",
+            StoryDetail {
+                title: "story".to_string(),
+                url: "https://example.com".to_string(),
+                comments: vec![
+                    Comment {
+                        short_id: "c1".to_string(),
+                        comment_plain: "one".to_string(),
+                        score: 0,
+                        depth: 0,
+                        commenting_user: "u1".to_string(),
+                        is_deleted: false,
+                    },
+                    Comment {
+                        short_id: "c2".to_string(),
+                        comment_plain: "two".to_string(),
+                        score: 0,
+                        depth: 0,
+                        commenting_user: "u2".to_string(),
+                        is_deleted: false,
+                    },
+                ],
+            },
+        );
         app.comment_selected = 1;
 
-        app.load_comments_partial(StoryDetail {
-            title: "story".to_string(),
-            url: "https://example.com".to_string(),
-            comments: vec![
-                Comment {
-                    short_id: "c1".to_string(),
-                    comment_plain: "one".to_string(),
-                    score: 0,
-                    depth: 0,
-                    commenting_user: "u1".to_string(),
-                    is_deleted: false,
-                },
-                Comment {
-                    short_id: "c2".to_string(),
-                    comment_plain: "two".to_string(),
-                    score: 0,
-                    depth: 0,
-                    commenting_user: "u2".to_string(),
-                    is_deleted: false,
-                },
-                Comment {
-                    short_id: "c3".to_string(),
-                    comment_plain: "three".to_string(),
-                    score: 0,
-                    depth: 0,
-                    commenting_user: "u3".to_string(),
-                    is_deleted: false,
-                },
-            ],
-        });
+        app.load_comments_partial(
+            "s1",
+            StoryDetail {
+                title: "story".to_string(),
+                url: "https://example.com".to_string(),
+                comments: vec![
+                    Comment {
+                        short_id: "c1".to_string(),
+                        comment_plain: "one".to_string(),
+                        score: 0,
+                        depth: 0,
+                        commenting_user: "u1".to_string(),
+                        is_deleted: false,
+                    },
+                    Comment {
+                        short_id: "c2".to_string(),
+                        comment_plain: "two".to_string(),
+                        score: 0,
+                        depth: 0,
+                        commenting_user: "u2".to_string(),
+                        is_deleted: false,
+                    },
+                    Comment {
+                        short_id: "c3".to_string(),
+                        comment_plain: "three".to_string(),
+                        score: 0,
+                        depth: 0,
+                        commenting_user: "u3".to_string(),
+                        is_deleted: false,
+                    },
+                ],
+            },
+        );
 
         assert_eq!(app.comment_selected, 1);
     }
-
 }

@@ -52,4 +52,17 @@ fn scrolling_far_past_first_screen_does_not_panic() {
     let backend = TestBackend::new(80, 24);
     let mut term = Terminal::new(backend).unwrap();
     term.draw(|f| pincer_cli::ui::draw(f, &mut app)).unwrap();
+
+    let buf = term.backend().buffer();
+    let mut rendered = String::new();
+    for y in 0..buf.area().height {
+        for x in 0..buf.area().width {
+            rendered.push_str(buf[(x, y)].symbol());
+        }
+        rendered.push('\n');
+    }
+    assert!(
+        rendered.contains("user_c150"),
+        "selected comment 150 must be visible (was blank before the pager fix), got:\n{rendered}"
+    );
 }
