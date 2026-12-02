@@ -127,6 +127,28 @@ fn empty_bookmarks_view_suggests_how_to_save() {
 }
 
 #[test]
+fn unread_unbookmarked_rows_have_no_left_gutter() {
+    let mut app = App::new();
+    app.stories = vec![
+        story("a", Feed::Hottest, "Unread title"),
+        story("b", Feed::Hottest, "Read title"),
+    ];
+    app.mark_story_read(Feed::Hottest, "b");
+
+    let buf = render(&mut app, 100, 20);
+    let (unread_x, _) = cell_of(&buf, "Unread title").expect("unread title");
+    let (read_x, _) = cell_of(&buf, "Read title").expect("read title");
+    assert_eq!(
+        unread_x, 1,
+        "unread/unbookmarked rows must start at the list's left edge"
+    );
+    assert!(
+        (read_x - unread_x) <= 2,
+        "the read marker must stay compact, not reserve a gutter"
+    );
+}
+
+#[test]
 fn mixed_feed_shows_source_tokens_per_story() {
     let mut app = App::new();
     app.feed = Feed::All;

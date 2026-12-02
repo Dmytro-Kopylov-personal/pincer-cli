@@ -219,21 +219,25 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
                 None => ("[?] ", palette.muted),
             };
             spans.push(Span::styled(token, Style::default().fg(color)));
-            prefix_width += token.len();
+            prefix_width += token.chars().count();
         }
-        // Non-color read cue; read titles are dimmed as well.
-        spans.push(Span::styled(
-            if read { "✓ " } else { "  " },
-            Style::default().fg(palette.muted),
-        ));
-        prefix_width += 2;
-        if !app.bookmarks_view {
-            let starred = app.is_bookmarked(s);
+        // Non-color state cues, rendered only when they apply. Reserving blank
+        // columns for the common unread/unbookmarked case pushed every
+        // headline rightwards for no information.
+        let mut state_marker = String::new();
+        if read {
+            state_marker.push('✓');
+        }
+        if !app.bookmarks_view && app.is_bookmarked(s) {
+            state_marker.push('★');
+        }
+        if !state_marker.is_empty() {
+            state_marker.push(' ');
+            prefix_width += state_marker.chars().count();
             spans.push(Span::styled(
-                if starred { "★ " } else { "  " },
-                Style::default().fg(palette.warning),
+                state_marker,
+                Style::default().fg(palette.muted),
             ));
-            prefix_width += 2;
         }
         spans.push(Span::styled(
             s.title.as_str(),
