@@ -13,7 +13,7 @@ All notable changes to this project are documented in this file.
 - Read/unread tracking: stories are marked read when comments, the article, or the link/thread in a browser are opened (`✓` marker + muted title), with an unread-only filter (`u`) and persisted history.
 - Bookmarks: save/unsave the selected story (`s`), a bookmarks view (`B`), and persistence in `state.json`.
 - Themes: `dark`, `light`, and `ansi` (16-color) palettes via `ui.theme` in config or `PINCER_THEME`.
-- Detailed architecture documentation (`ARCHITECTURE.md`): runtime loop, state machine, caching/prefetch, concurrency, rendering, testing, invariants, and extension guide.
+- Detailed architecture documentation (`ARCHITECTURE.md`) with Mermaid diagrams: system context and module graph, runtime loop, concurrency model, flow state machine, data model/identity, story loading, caching/prefetch, All-feed merging, comments/article pipelines, rendering, configuration/persistence, error recovery, testing, CI, extension guides, invariants, and known limitations.
 - Progressive Hacker News comment loading.
 - Story-page background prefetch and cache reuse.
 - Startup/performance/network/UI runtime configuration via config file and environment variables.

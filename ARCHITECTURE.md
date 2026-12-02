@@ -5,7 +5,36 @@ state machine, the data and caching layers, and the tradeoffs behind them. It is
 meant to be the starting point for anyone changing the code, not a user manual
 (see [README.md](README.md) for controls and configuration).
 
-## Design goals
+Diagrams use [Mermaid](https://mermaid.js.org/) and render on GitHub.
+
+## Contents
+
+1. [Design goals](#1-design-goals)
+2. [System context](#2-system-context)
+3. [Module map](#3-module-map)
+4. [Runtime loop](#4-runtime-loop)
+5. [Concurrency model](#5-concurrency-model)
+6. [Flow state machine](#6-flow-state-machine)
+7. [Data model and identity](#7-data-model-and-identity)
+8. [Story loading lifecycle](#8-story-loading-lifecycle)
+9. [Caching](#9-caching)
+10. [Providers and the All feed](#10-providers-and-the-all-feed)
+11. [Comments pipeline](#11-comments-pipeline)
+12. [Article pipeline](#12-article-pipeline)
+13. [Rendering](#13-rendering)
+14. [Search](#14-search)
+15. [Configuration and persistence](#15-configuration-and-persistence)
+16. [Error handling and recovery](#16-error-handling-and-recovery)
+17. [Performance notes](#17-performance-notes)
+18. [Security and robustness](#18-security-and-robustness)
+19. [Testing](#19-testing)
+20. [CI and release](#20-ci-and-release)
+21. [Extending the app](#21-extending-the-app)
+22. [Invariants to preserve](#22-invariants-to-preserve)
+23. [Known limitations and future work](#23-known-limitations-and-future-work)
+24. [Glossary](#24-glossary)
+
+## 1. Design goals
 
 1. **The UI thread never blocks on network I/O.** Network work always happens on
    background threads; results arrive over channels and are applied in the main
@@ -21,48 +50,60 @@ meant to be the starting point for anyone changing the code, not a user manual
    `ArticleText`.
 6. **Accessibility is not color-only.** Read/bookmark/source/selection state all
    have textual or shape cues in addition to styling.
+7. **Fail soft.** A failed provider, stale cache, canceled load, or unreadable
+   article degrades to a message and a recovery path instead of a panic.
 
-## System overview
+## 2. System context
 
-```text
-                 stdin (crossterm events)
-                          │
-                          ▼
-┌─────────────────────────────────────────────────────────────┐
-│ main.rs — terminal loop                                     │
-│  • poll input, handle keys, drive flow transitions          │
-│  • drain result channels, apply stale checks, draw          │
-└───────────────┬───────────────────────────────┬─────────────┘
-                │                               │
-       reads/writes state                     spawns work
-                │                               │
-                ▼                               ▼
-┌──────────────────────────┐       ┌───────────────────────────┐
-│ app.rs — App             │       │ background loaders        │
-│  • flow state machine    │       │  • stories / prefetch     │
-│  • per-feed story state  │       │  • comments (progressive) │
-│  • caches (stories,      │◄──────┤  • article fetch/extract  │
-│    comments, article)    │ mpsc  └─────────────┬─────────────┘
-│  • read/bookmark state   │                     │
-│  • search/collapse state │                     ▼
-└──────────┬───────────────┘       ┌───────────────────────────┐
-           │                       │ api.rs                    │
-           ▼                       │  • Lobsters / HN adapters │
-┌──────────────────────────┐       │  • All-feed merging       │
-│ ui.rs — rendering        │       │  • article extraction     │
-│  • list/comments/article │       └─────────────┬─────────────┘
-│  • themes, status, help  │                     │
-└──────────────────────────┘                     ▼
-                                   ┌───────────────────────────┐
-                                   │ HTTP (reqwest, rustls)    │
-                                   └───────────────────────────┘
-
- Auxiliary: cache.rs (TTL + on-disk cache), settings.rs (config/env),
- state.rs (persisted session state), config.rs (config schema),
- keymap.rs (actions and bindings).
+```mermaid
+flowchart LR
+  User["User (keyboard)"] --> Loop["main.rs event loop"]
+  Loop --> App["App state<br/>app.rs"]
+  Loop --> Workers["Background loaders"]
+  Workers --> Api["api.rs adapters"]
+  Api --> Net["Lobsters / HN / article sites"]
+  Workers --> Caches["Memory caches<br/>disk cache"]
+  App --> Ui["ui.rs renderer"]
+  Ui --> Term["Terminal"]
+  Loop <--> StateFile["state.json"]
+  Cfg["config.json + env"] --> Loop
+  Term --> Loop
 ```
 
-## Module map
+The process is single-threaded from the UI's point of view. Everything that
+touches the network is spawned as a short-lived worker; the terminal loop keeps
+polling input and redrawing from in-memory state.
+
+## 3. Module map
+
+```mermaid
+flowchart TD
+  Main["main.rs<br/>loop + loaders"] --> AppM["app.rs<br/>state machine"]
+  Main --> ApiM["api.rs<br/>providers"]
+  Main --> CacheM["cache.rs<br/>TTL + disk"]
+  Main --> ConfigM["config.rs<br/>schema"]
+  Main --> KeymapM["keymap.rs<br/>actions"]
+  Main --> SettingsM["settings.rs<br/>resolution"]
+  Main --> StateM["state.rs<br/>session state"]
+  Main --> UiM["ui.rs<br/>rendering"]
+
+  AppM --> ApiM
+  AppM --> CacheM
+  AppM --> ConfigM
+
+  UiM --> AppM
+  UiM --> ApiM
+  UiM --> ConfigM
+
+  SettingsM --> ApiM
+  SettingsM --> AppM
+  SettingsM --> ConfigM
+  SettingsM --> KeymapM
+
+  CacheM --> ApiM
+  StateM --> ApiM
+  ConfigM --> KeymapM
+```
 
 | Module | Responsibility |
 |---|---|
@@ -76,18 +117,49 @@ meant to be the starting point for anyone changing the code, not a user manual
 | [`src/config.rs`](src/config.rs) | Config file schema and `Theme`. |
 | [`src/keymap.rs`](src/keymap.rs) | `KeyAction` enum and per-context vim/plain bindings. |
 
-## Runtime loop
+## 4. Runtime loop
 
-The loop in [`run()`](src/main.rs) is a repeated sequence:
+```mermaid
+sequenceDiagram
+  autonumber
+  participant T as Terminal
+  participant M as Main loop
+  participant A as App
+  participant CH as Channels
+  participant W as Workers
+  participant U as Renderer
 
-1. `tick_frame()` for profiling/spinner counters.
-2. Drain channels (stories, prefetch, comments, article) and apply results.
-3. Run scheduled work: queued refresh, keepalive refresh, tab freshness,
-   infinite-scroll auto-preload.
-4. Apply restored selection once stories are available.
-5. Draw **only if** there was input, a redraw was requested, or a load is in
-   flight.
-6. Poll input: 80 ms while loading, 200 ms while idle.
+  loop Every tick
+    M->>A: tick_frame()
+    M->>CH: try_recv()
+    CH-->>M: Stories / Prefetch / Comments / Article results
+    M->>A: apply results if still current
+    M->>A: scheduled work (refresh, keepalive, preload)
+    alt input, needs_redraw, or loading
+      M->>U: draw()
+      U->>A: read state and update wrap caches and viewports
+    end
+    M->>T: poll(80 ms loading / 200 ms idle)
+    T-->>M: key or resize
+    M->>A: handle_key()
+    M->>W: spawn loaders for effects
+  end
+```
+
+### Tick phases
+
+| Phase | What happens |
+|---|---|
+| 1 | `tick_frame()` advances the spinner/profiling counter. |
+| 2 | Drain all four channels (stories, prefetch, comments, article). |
+| 3 | Apply queued refresh; paged-mode keepalive; tab-top freshness; infinite auto-preload. |
+| 4 | Apply the restored selection once stories are available. |
+| 5 | Draw if there was input, `needs_redraw` is set, or a load is in flight. |
+| 6 | Poll for input, then dispatch one key/resize event. |
+
+The poll interval is 80 ms while stories, comments, article, or a background
+refresh is active, and 200 ms when idle. Drawing is skipped on idle ticks with no
+state change, which keeps CPU usage low.
 
 ### Redraw discipline
 
@@ -96,11 +168,100 @@ consumes it after a draw. Loaders never touch the terminal. The comments
 renderer reconciles scroll state during draw, so renderer-side fixes must not
 request another redraw (that would spin the loop).
 
+```mermaid
+flowchart TD
+  Tick["Tick complete"] --> Input{"Input received?"}
+  Input -- yes --> Draw["Draw + consume redraw"]
+  Input -- no --> Redraw{"needs_redraw?"}
+  Redraw -- yes --> Draw
+  Redraw -- no --> Loading{"Loading?"}
+  Loading -- yes --> Draw
+  Loading -- no --> Idle["Skip draw"]
+```
+
 ### Effects, not states
 
-Loading, refreshing, browser opens, and fetches are effects. They are
-represented by flags/status text and channel messages, not long-lived flow
-states. The flow machine only describes what the user is looking at.
+Loading, refreshing, browser opens, and fetches are effects. They are represented
+by flags/status text and channel messages, not long-lived flow states. The flow
+machine only describes what the user is looking at.
+
+### Startup and shutdown
+
+```mermaid
+sequenceDiagram
+  participant Main as main()
+  participant Cfg as config
+  participant Set as settings
+  participant St as state
+  participant Cache as disk cache
+  participant Run as run loop
+
+  Main->>Main: raw mode + alternate screen
+  Main->>Cfg: load config.json
+  Main->>Set: resolve config + env
+  Main->>St: load state.json
+  Note over Main,St: feed/page restore (optional), selection,<br/>read history, bookmarks
+  Main->>Cache: preload recent comments
+  Main->>Run: run()
+  Run->>Cache: seed page 1 of concrete feeds
+  Run-->>Main: quit
+  Main->>St: save state.json
+  Main->>Main: disable raw mode + leave alternate screen
+```
+
+State is written on clean exit. A crash loses only the current session state
+(read history and bookmarks are as current as the last successful save).
+
+## 5. Concurrency model
+
+```mermaid
+flowchart LR
+  subgraph UI [UI thread]
+    Loop["main loop"]
+    Rx["result channels"]
+  end
+  subgraph BG [Background workers]
+    SW["stories"]
+    PW["prefetch"]
+    CW["comments"]
+    AW["article"]
+    DW["disk writes"]
+  end
+
+  Loop -- "spawn + Sender clone" --> SW
+  Loop -- "spawn + Sender clone" --> PW
+  Loop -- "spawn + Sender clone" --> CW
+  Loop -- "spawn + Sender clone" --> AW
+  SW -- StoriesLoadResult --> Rx
+  PW -- StoriesPrefetchResult --> Rx
+  CW -- CommentsLoadResult --> Rx
+  AW -- ArticleLoadResult --> Rx
+  Loop -- "fire-and-forget" --> DW
+```
+
+### Channels and messages
+
+| Channel | Payload | Producer | Consumer | Matching rule |
+|---|---|---|---|---|
+| `stories` | `StoriesLoadResult` | page/batch fetchers | main loop | `request_id` must be current |
+| `prefetch` | `StoriesPrefetchResult` | prefetch workers | main loop | cache-only; no request ID |
+| `comments` | `CommentsLoadResult` | comment worker | main loop | `pending_comment_story_id` |
+| `article` | `ArticleLoadResult` | article worker | main loop | `article_story_short_id` |
+
+### Threading by workload
+
+| Workload | Threading model | Concurrency |
+|---|---|---|
+| Single story page | One worker; Lobsters is one request, HN fans out item requests. | 1 worker, up to 8 HN items |
+| Story batch (infinite scroll) | One worker; scoped threads per page. | Up to `count` pages |
+| HN page items | Scoped threads inside the page fetch. | 8 items at a time |
+| Comment tree | One worker; scoped threads per chunk, recursive. | `hn_comments_fetch_concurrency` (default 12) |
+| Article fetch/extraction | One worker per open/reload. | 1 request |
+| Disk cache writes | Detached short-lived threads. | fire-and-forget |
+
+The only shared synchronization is the HTTP client (`Mutex<Option<Client>>`), the
+API runtime config (`Mutex<ApiRuntimeConfig>`), and the scoped-thread joins.
+There is no shared mutable `App` state across threads.
 
 ### Staleness and cancellation
 
@@ -111,21 +272,42 @@ states. The flow machine only describes what the user is looking at.
   not touch the UI.
 - **Article**: results are applied only while `article_story_short_id` matches.
 - **Prefetch**: no request ID; prefetch results only update the cache.
+- **Background refresh**: flagged separately; its results update the cache but
+  never replace the visible list.
 
-## Flow state machine
+```mermaid
+flowchart TD
+  Start["Async result arrives"] --> Kind{"Which channel?"}
+  Kind -- stories --> SId{"request_id current?"}
+  SId -- no --> Drop["Drop"]
+  SId -- yes --> SBg{"background refresh?"}
+  SBg -- yes --> CacheOnly["Cache only"]
+  SBg -- no --> ApplyStories["Apply to visible list"]
+  Kind -- comments --> CId{"pending story matches?"}
+  CId -- no --> CacheComment["Cache final only"]
+  CId -- yes --> ApplyComments["Apply partial/final"]
+  Kind -- article --> AId{"open article matches?"}
+  AId -- no --> Drop
+  AId -- yes --> ApplyArticle["Apply article"]
+```
 
-```text
-List ──Enter──▶ Comments ──/──▶ SearchingComments
- │                 │                    │
- │                 └────Esc/Enter───────┘
- │
- ├──a──▶ Article ──/──▶ SearchingArticle
- │          │                   │
- │          └────Esc/Enter──────┘
- │
- └──Esc──▶ Quitting (unless the bookmarks view is open)
+## 6. Flow state machine
 
-?  ──▶ Help<current>   (Help* mirrors every base state)
+```mermaid
+stateDiagram-v2
+  [*] --> List
+  List --> Comments: Enter
+  List --> Article: a
+  Comments --> SearchingComments: slash
+  Article --> SearchingArticle: slash
+  SearchingComments --> Comments: Enter or Esc
+  SearchingArticle --> Article: Enter or Esc
+  Comments --> List: Esc
+  Article --> List: Esc
+  List --> Quitting: q
+  Comments --> Quitting: q
+  Article --> Quitting: q
+  note right of List : ? opens Help over the current state. Esc leaves bookmarks instead of quitting.
 ```
 
 | State | Meaning |
@@ -135,13 +317,29 @@ List ──Enter──▶ Comments ──/──▶ SearchingComments
 | `SearchingComments` | Comment-search input. |
 | `Article` | Article reader. |
 | `SearchingArticle` | Article-search input. |
-| `Help*` | Help overlay on top of the base state. |
+| `Help*` | Help overlay on top of the base state (`HelpList`, `HelpComments`, `HelpSearchingComments`, `HelpArticle`, `HelpSearchingArticle`). |
 | `Quitting` | Terminal teardown. |
 
 `View` (`List`, `Comments`, `Article`) is derived from the flow state and drives
-rendering and key context. The **bookmarks view is not a flow state**: it is a
-boolean overlay on `List` that swaps the story source. `Esc` leaves it instead
-of quitting.
+rendering and key context:
+
+| Flow states | View | Key context |
+|---|---|---|
+| `List`, `HelpList` | `List` | `List` |
+| `Comments`, `SearchingComments`, `HelpComments`, `HelpSearchingComments` | `Comments` | `Comments` / `Search` |
+| `Article`, `SearchingArticle`, `HelpArticle`, `HelpSearchingArticle` | `Article` | `Article` / `Search` |
+
+### Help overlay
+
+Help is not a separate mode that loses the base view: each base state has a
+matching `Help*` variant, and toggling help twice (or pressing `Esc`) returns to
+the base state. `q` quits even while help is open.
+
+### Bookmarks view is an overlay
+
+The bookmarks view is **not** a flow state. It is a boolean on `List` that swaps
+the story source from the active feed to saved stories. `Esc` leaves it instead
+of quitting; feed switching and paging leave it as needed.
 
 ### Pinned open story
 
@@ -150,25 +348,87 @@ because the unread filter can shrink the list or move the selection while a view
 is open. Permalinks, browser actions, refreshes, and article reloads target
 `current_story` — never "whatever is selected right now".
 
-## State model
+## 7. Data model and identity
 
-### Stories and per-feed state
+```mermaid
+classDiagram
+  class Story {
+    +String short_id
+    +String title
+    +String url
+    +i32 score
+    +i32 comment_count
+    +Vec~String~ tags
+    +String submitter_user
+    +String comments_url
+    +String description_plain
+    +Feed feed
+  }
+  class Comment {
+    +String short_id
+    +String comment_plain
+    +i32 score
+    +usize depth
+    +String commenting_user
+    +bool is_deleted
+  }
+  class StoryDetail {
+    +String title
+    +String url
+    +Vec~Comment~ comments
+  }
+  class ArticleText {
+    +String title
+    +String text
+  }
+  class Feed {
+    <<enumeration>>
+    All
+    Hottest
+    Newest
+    HnTop
+    HnNew
+  }
+  class Source {
+    <<enumeration>>
+    Lobsters
+    HackerNews
+  }
+
+  Story --> Feed : provenance
+  Feed --> Source : adapter
+  StoryDetail *-- Comment
+```
+
+| Entity | Notes |
+|---|---|
+| `Story` | List payload plus `description_plain` (local text posts) and `feed` (provenance). `feed` defaults to `Hottest` for older payloads/cache files. |
+| `Comment` | Flattened tree node: `depth` is thread depth, not a parent pointer. |
+| `StoryDetail` | A story's comments plus canonical title/URL. |
+| `ArticleText` | Extracted readable title/body. |
+| `Feed` | Concrete feed or the mixed `All` feed. |
+| `Source` | Provider (Lobsters / Hacker News) behind a concrete feed. |
+
+### Per-feed state
 
 `App` keeps `stories` for the active feed plus a `FeedState`
 (`stories`, `page`, `selected`) per visited feed. Switching feeds parks the
 current state and restores the target instantly; if the field was never visited,
 the app loads it from cache or the network.
 
+### Visible selection
+
 `selected` is an index into the **visible** list. With the unread filter off,
 visible ≡ raw. With it on, `selected_story()` maps the visible index through
-`visible_story_indices()` to the raw story. This keeps navigation bounded even
-when read rows are hidden.
+`visible_story_indices()` to the raw story. `needs_more_stories()` also uses the
+visible count, and requires a non-empty visible list so an all-read feed cannot
+trigger endless loading.
 
 ### Story identity
 
 Read tracking and bookmarks identify a story by `(source, short_id)`, not by
 feed: the same Lobsters story can appear in Hottest and Newest, and the same HN
-item can appear in Top and New. The key format persisted for read history is
+item can appear in Top and New. The persisted read key is
 `<source>:<short_id>` (for example `lobsters:abc123`, `hn:41234567`).
 
 `Story.feed` records the concrete provider feed a story was fetched from. The
@@ -185,20 +445,152 @@ this tag on load, which also migrates older cache files.
   an `[UNREAD]` badge, and the list renders `✓` + a dimmed title for read rows.
 - Bookmarks are never hidden by the filter: saving is an explicit signal that
   the story should remain reachable.
-- Infinite-scroll triggers use the **visible** count, and the guard requires a
-  non-empty visible list, so an all-read feed cannot cause an endless load loop.
 
 ### Bookmarks
 
 Bookmarks store the complete `Story` (title, URL, score, comments URL, body
 excerpt, source feed), so the bookmarks view works offline. `s` toggles the
 selected story; `B` toggles the view; `Esc` returns to the feed. Removing a
-bookmark from the view clamps the selection. `state.json` stores them as a
-plain list in insertion order.
+bookmark from the view clamps the selection. `state.json` stores them as a plain
+list in insertion order.
 
-## Data fetching
+## 8. Story loading lifecycle
 
-### Providers
+```mermaid
+sequenceDiagram
+  participant U as User
+  participant M as Main loop
+  participant A as App
+  participant W as Worker
+  participant C as Cache
+  participant Api as api.rs
+
+  U->>M: Enter / r / Tab / page key
+  M->>A: begin_stories_loading() or allocate_request_id()
+  alt fresh cache available
+    A-->>M: cached stories
+    M->>A: replace visible list
+  else stale cache available
+    A-->>M: cached stories
+    M->>A: show immediately
+    M->>W: spawn background revalidation
+  else cache miss
+    M->>A: mark loading
+    M->>W: spawn fetch (single page or batch)
+  end
+  W->>Api: fetch_stories / fetch_stories_batch
+  Api-->>W: stories or error
+  W-->>M: StoriesLoadResult(request_id)
+  M->>A: apply only if request_id is current
+  M->>C: update memory + disk cache
+```
+
+### Cache decision path
+
+```mermaid
+flowchart TD
+  Start(["refresh_stories"]) --> Fresh{"cached and fresh?"}
+  Fresh -- yes --> Serve["Serve cache, no network"]
+  Serve --> Next["Prefetch next pages"]
+  Fresh -- no --> Has{"page cached at all?"}
+  Has -- yes --> Show["Serve stale immediately + background refresh"]
+  Has -- no --> Loading["Show loading + fetch in worker"]
+  Show --> Apply["Apply only if request ID current"]
+  Loading --> Apply
+```
+
+### Pagination vs. infinite scroll
+
+| Mode | Initial load | Navigation | Preload |
+|---|---|---|---|
+| `Paged` | 1 page | `[`/`]`, `PgUp`/`PgDn` | Background prefetch + keepalive |
+| `Infinite` | 4 pages (100 stories) | selections near the bottom trigger more | Auto-chain to `prefetch_max_pages` |
+
+Out-of-range pages fall back to page 1 when a provider returns an empty page or
+a 404/"not found" error.
+
+### Batch fetches
+
+`fetch_stories_batch` exists because HN's ID list can be fetched once and shared
+across page requests. Lobsters pages are fetched in parallel scoped threads; HN
+fetches the ID list once, then each page's items with 8-way scoped concurrency.
+
+### Prefetch schedule
+
+| Trigger | Work |
+|---|---|
+| Startup | Current concrete feed deep-preloads pages 5..`prefetch_max_pages`; other feeds warm page 2 once. |
+| After a load | Current feed prefetches subsequent pages; other concrete feeds keep page 1 warm. |
+| 30 s timer | Revalidate page 1 of non-active feeds if stale. |
+| 60 s timer | Paged mode only, never while viewing bookmarks: revalidate the active page. |
+| Infinite auto-preload | Chain the next page whenever the previous one completes, up to the budget. |
+
+The mixed `All` feed is deliberately excluded from background prefetch: doing so
+would duplicate every provider request. Its pages are fetched on demand.
+
+## 9. Caching
+
+```mermaid
+flowchart LR
+  Net["Network"] --> Mem["In-memory caches"]
+  Mem --> Ui["UI"]
+  Mem --> Disk["~/.config/pincer-cli/cache"]
+  Disk --> Mem
+  Disk --> Ui
+```
+
+| Cache | Capacity | Lifetime | Notes |
+|---|---|---|---|
+| Story pages | 50 `(feed, page)` entries | 60 s fresh / 300 s stale | `CachedStories`; LRU-ish eviction. |
+| Story details (comments) | 24 entries | session | Keyed by `short_id`. |
+| Articles | 8 entries | session | Keyed by `short_id`; memory only. |
+| Wrapped comment lines | current story | invalidated by width/story | Incremental as comments grow. |
+| Wrapped article lines | current article | invalidated by width/article | Recomputed on width change. |
+
+### TTL lifecycle
+
+```mermaid
+stateDiagram-v2
+  [*] --> Fresh: fetched or disk-seeded
+  Fresh --> Stale: 60 s
+  Stale --> Expired: 300 s
+  Stale --> Fresh: revalidated
+  Expired --> Fresh: revalidated
+```
+
+Fresh pages are served without any network call. Stale or expired pages are
+still served immediately and revalidated in the background
+(serve-while-revalidate); `is_expired` additionally makes the next feed eligible
+for a predictive prefetch.
+
+### Disk cache
+
+`~/.config/pincer-cli/cache/` stores:
+
+- `stories_<feed>_p<page>.json` — story pages,
+- `comments_<short_id>.json` — comment threads.
+
+```json
+// stories_hottest_p1.json (shape)
+{ "stories": [ /* Story objects */ ] }
+
+// comments_abc123.json (shape)
+{
+  "title": "Story title",
+  "url": "https://example.com/story",
+  "comments": [ /* Comment objects */ ]
+}
+```
+
+Writes are fire-and-forget on background threads (comments on final load even if
+the view was canceled). Disk reads are startup-oriented: page 1 of every concrete
+feed is seeded into memory, and comments for the 10 most recently viewed stories
+are preloaded. Other disk entries are not read on demand.
+
+The disk cache has no eviction policy; it grows with browsing. Clearing the
+directory is safe.
+
+## 10. Providers and the All feed
 
 | Feed | Source | Mechanism |
 |---|---|---|
@@ -208,35 +600,30 @@ plain list in insertion order.
 | `HnNew` | Hacker News | Firebase `newstories.json` + per-item fetch |
 | `All` | Mixed | Lobsters Hottest + HN Top, interleaved by rank |
 
-Lobsters pages are full story payloads. HN returns an ID list; the client slices
-25 IDs per page and fans out item requests with up to 8 concurrent scoped
-threads.
+```mermaid
+sequenceDiagram
+  participant W as Worker
+  participant Api as api.rs
+  participant L as Lobsters
+  participant H as HN
 
-### The All feed
+  W->>Api: fetch_stories(All, page)
+  par
+    Api->>L: Hottest page N
+    L-->>Api: stories
+  and
+    Api->>H: Top page N
+    H-->>Api: stories
+  end
+  Api->>Api: interleave by rank (l0, h0, l1, h1, ...)
+  Note over Api: one provider failing returns the other's stories
+  Api-->>W: merged stories with concrete feed tags
+```
 
-`fetch_stories(All, page)` fetches the Lobsters Hottest page and the HN Top page
-concurrently, then interleaves the two rank-ordered lists
-(`l[0], h[0], l[1], h[1], …`). Interleaving — rather than sorting by raw score —
-avoids one site's score scale dominating the mix.
-
-If one provider fails, the other's stories are still returned; an error is only
-surfaced when both fail. Paging follows each provider's page N. Batched fetches
-for infinite scroll merge the two providers' batches page-by-page with the same
-rule.
-
-Background prefetch deliberately **skips the mixed feed** (`ensure_feed_prefetch`
-returns early for `All`): prefetching it would duplicate every provider request.
-Mixed pages are fetched on demand through the normal refresh path.
-
-### Batch fetches and pagination
-
-- Paged mode: one page per refresh; `[`/`]` and `PgUp`/`PgDn` move pages.
-- Infinite mode: initial load requests 4 pages (100 stories); the loop then
-  chains pages up to `prefetch_max_pages`.
-- `fetch_stories_batch` exists because HN's ID list can be fetched once and
-  shared across page requests.
-- Out-of-range pages fall back to page 1 when a provider returns an empty page or
-  a 404/"not found" error.
+Interleaving — rather than sorting by raw score — avoids one site's score scale
+dominating the mix. Batched fetches for infinite scroll merge the two providers'
+batches page-by-page using the same rule. If both providers fail, the error is
+surfaced; if only one fails, the feed degrades gracefully.
 
 ### Retries and timeouts
 
@@ -245,85 +632,111 @@ config: connect timeout, request timeout, attempt count, and exponential backoff
 (base `retry_backoff_ms`, capped at 5 s). Article extraction itself is not
 retried (it would fail deterministically).
 
-## Caching
+## 11. Comments pipeline
 
-### In-memory tiers
+```mermaid
+sequenceDiagram
+  participant M as Main loop
+  participant W as Comment worker
+  participant Api as api.rs
 
-| Cache | Capacity | Notes |
-|---|---|---|
-| Story pages | 50 `(feed, page)` entries | `CachedStories` with TTL. |
-| Story details (comments) | 24 entries | Keyed by `short_id`. |
-| Articles | 8 entries | Keyed by `short_id`; memory only. |
-| Wrapped comment lines | current story | Recomputed on width change; incremental on growth. |
-| Wrapped article lines | current article | Recomputed on width change. |
+  M->>W: open story (feed + short_id)
+  W->>Api: fetch detail / progressive
+  Api-->>W: first chunk
+  W-->>M: Partial result
+  M->>M: update comments incrementally
+  Api-->>W: more chunks
+  W-->>M: Partial results
+  Api-->>W: final chunk
+  W-->>M: Final result
+  M->>M: cache, disk save, status, recent story
+```
 
-`CachedStories` has two TTLs: **fresh** (< 60 s) and **stale** (< 300 s).
-Fresh pages are served without any network call. Stale or expired pages are
-still served immediately and revalidated in the background
-(serve-while-revalidate); `is_expired` additionally makes the next feed
-eligible for a predictive prefetch.
+HN threads load progressively: the first chunk is emitted quickly, then further
+chunks follow as the tree is traversed. Lobsters returns a single detail payload.
+Results are matched against `pending_comment_story_id`; canceled loads still
+write to the disk cache.
 
-Disk-seeded pages are wrapped by `CachedStories::new`, so they start "fresh" for
-TTL purposes even if the file is old. The first network revalidation corrects
-that.
+### Comment layout math
 
-### Disk cache
+The pane is a flattened line buffer, not a list of variable-height rows. Each
+comment contributes:
 
-`~/.config/pincer-cli/cache/` stores:
+- 1 header line (marker, indentation, user, score),
+- `body` wrapped body lines (or 1 `[collapsed]` line),
+- 1 trailing blank separator.
 
-- `stories_<feed>_p<page>.json` — story pages,
-- `comments_<short_id>.json` — comment threads.
+`CommentSpan { index, start, body }` records where each block begins;
+`content_end() = start + body + 1` and `block_lines() = body + 2`. The renderer
+reports the viewport height back to `App`, which reconciles the scroll window
+around the selection. This gives line-accurate paging inside very tall comments.
 
-Writes are fire-and-forget on background threads (comments on final load even if
-the view was canceled). Startup seeds page 1 of every concrete feed from disk
-and preloads comments for the 10 most recently viewed stories, so reopening a
-story is usually instant.
+Movement is pager-style: pressing `j`/`k` first scrolls within the selected
+comment if it is taller than the viewport, only then moving to the neighbor.
+`PgUp`/`PgDn` move the viewport and select the comment covering the new top.
 
-### Prefetch policy
+### Comment search, collapse, and high-score jump
 
-- Startup: the current concrete feed deep-preloads from page 5 up to
-  `prefetch_max_pages`; other feeds warm page 2 once (page 1 is seeded from
-  disk).
-- After a load: current feed prefetches subsequent pages; other concrete feeds
-  keep page 1 warm.
-- A 30 s timer revalidates page 1 of the non-active feeds.
-- A 60 s timer (paged mode only, never while viewing bookmarks) revalidates the
-  active page.
+- Search builds a filtered index cache, invalidated when comments change.
+- `z` toggles a per-story collapsed set; collapsed blocks render one summary line.
+- `H` jumps to the next comment with score ≥ 5 (wrapping around).
 
-## Article reader
+## 12. Article pipeline
 
-1. The selected story is pinned as `current_story` and marked read.
-2. If `url` is empty or equals `comments_url` (Ask HN, Lobsters text posts), the
-   body renders locally from `description_plain`.
-3. Otherwise a thread fetches the page (5 MiB cap, retries) and
-   `dom_smoothie` extracts the readable content in `TextMode::Formatted`.
-4. The extracted body is trimmed and the leading title is removed (the UI shows
-   the title in the pane border). Fewer than 40 characters means "unreadable".
-5. Successful extraction is cached in memory per story; `r` invalidates and
-   re-fetches.
-6. Rendering wraps text to the pane width, caches lines by width, scopes
-   scrolling to the viewport, and highlights `/` search matches case-insensitively
-   at character granularity.
+```mermaid
+flowchart TD
+  Open(["Press a on a story"]) --> Pin["Pin current_story + mark read"]
+  Pin --> Local{"url empty or equals comments_url?"}
+  Local -- yes --> LocalText["Render description_plain locally"]
+  Local -- no --> Cached{"Cached article?"}
+  Cached -- yes --> Render["Render cached text"]
+  Cached -- no --> Fetch["Worker fetch with retries"]
+  Fetch --> Extract["dom_smoothie readability<br/>TextMode::Formatted"]
+  Extract --> Title["Trim body + strip leading title"]
+  Title --> Length{"At least 40 chars?"}
+  Length -- yes --> Store["Cache + render"]
+  Length -- no --> Error["Error view: r retry, o browser, Esc back"]
+```
 
-Extraction is heuristic by nature: navigation chrome, cookie banners, or
-JavaScript-rendered text can leak in or be dropped. The error state offers
-`r` (retry) and `o` (open in browser).
+- HTML downloads are capped at 5 MiB; extraction below 40 characters is treated
+  as unreadable (paywall/JS-only/non-article).
+- Text posts (Ask HN, Lobsters self-posts) render their inline body with no fetch.
+- Successful extraction is cached in memory per story; `r` invalidates and
+  re-fetches.
+- The article body is rendered as plain text; links and images are not
+  interactive.
 
-## Rendering
+## 13. Rendering
 
 ### Layout
 
-Three vertical bands: a one-line mode banner, the content area, and a two-line
-status/help area. The help overlay is centered at 80 % × 70 %.
+```mermaid
+flowchart TB
+  Banner["1 line: mode | nav | theme | contrast | source/view"]
+  Content["flexible: list / comments / article"]
+  Status["2 lines: score + status + context help/recovery"]
+  Banner --> Content --> Status
+```
+
+The help overlay is a centered panel at 80 % × 70 %, rendered on top of the
+current view.
 
 ### Themes
 
 `ui::Palette` is derived per frame from `App.theme` and `high_contrast`:
 
-- `dark` (default): white/gray text, cyan accents, truecolor selected rows.
-- `light`: dark text on light terminals, magenta warnings.
-- `ansi`: only the 16 ANSI colors; no truecolor values (regression-tested).
-- High contrast overrides the theme with a black/white palette.
+| Token | Dark | Light | ANSI (16-color) |
+|---|---|---|---|
+| Text | White | Black | terminal default |
+| Muted | Gray | DarkGray | DarkGray |
+| Accent | Cyan | Blue | Cyan |
+| Warning | Yellow | Magenta | Yellow |
+| Tag | Cyan | Blue | Cyan |
+| Selected row | truecolor dark | truecolor light | DarkGray |
+| Banner | DarkGray | light gray | DarkGray |
+| Overlay | truecolor dark | light gray | terminal default |
+
+High contrast overrides all themes with a black/white palette.
 
 ### List rendering
 
@@ -333,17 +746,15 @@ column — the selected story's score is shown in the status line. Source tokens
 (`[L]` / `[H]`) appear in the mixed feed and bookmarks view. Read and bookmark
 cues (`✓`, `★`) are rendered **only when they apply**, so unread/unbookmarked
 headlines start at the left edge instead of behind a reserved marker gutter.
-Selection uses reverse video plus the list highlight.
+Selection uses reverse video.
 
 ### Comments rendering
 
-The comments pane is not a `List` of variable-height rows; it is a flattened line
-buffer built from `CommentLayout` spans (header + wrapped body + separator).
-This allows line-accurate scrolling and pager-style navigation inside tall
-comments. The renderer reports the viewport height back to `App`, which
-reconciles the scroll window around the selection. Selected rows get a
-background plus a `▶` marker; collapsed comments are summarized; a scrollbar
-tracks the pane whenever comments are present.
+The pane is a flattened line buffer built from `CommentLayout` spans. It uses
+`Clear` before redrawing the visible window so stale rows cannot linger when
+scrolling back from the end. Selected rows get a background plus a `▶` marker;
+collapsed comments are summarized; a scrollbar tracks the pane whenever comments
+are present.
 
 ### Article rendering
 
@@ -360,25 +771,33 @@ The status line shows the selected story's score, status text, a state prefix
 telemetry when enabled. The second line combines context keys with a recovery
 hint. The help overlay lists the active bindings and theme values.
 
-## Search
+## 14. Search
 
-- **Comments**: `/` enters search input; applying it builds a filtered index
-  cache (invalidated on comment changes). `n` advances matches; `H` jumps to the
-  next high-score comment; movement is pager-aware for tall comments.
-- **Article**: `/` searches wrapped lines; `n` advances and wraps around. The
-  first match is scrolled into view on apply.
+| Context | Query storage | Matching | Navigate |
+|---|---|---|---|
+| Comments | `active_search` + filtered index cache | body/user, lowercased substring | `n` next match; `H` next high score |
+| Article | `article_active_search` | wrapped lines, case-insensitive char scan | `n` next match, wraps |
 
 Both search modes are represented in the flow machine (`SearchingComments`,
-`SearchingArticle`) so input keys take precedence over global bindings.
+`SearchingArticle`) so input keys take precedence over global bindings. Article
+match highlighting works at character granularity so Unicode case folding cannot
+drift byte offsets.
 
-## Configuration and persistence
+## 15. Configuration and persistence
 
 ### Resolution order
 
-Defaults → `~/.config/pincer-cli/config.json` → environment variables. An
-unreadable/invalid config file is ignored with a status warning; environment
-variables override valid file values. `RuntimeSettings` is a `Copy` bundle
-passed through the loop.
+```mermaid
+flowchart LR
+  D["Built-in defaults"] --> C["config.json"]
+  C --> E["Environment variables"]
+  E --> R["RuntimeSettings"]
+  R --> App["App / loaders"]
+```
+
+An unreadable or invalid config file is ignored with a status warning;
+environment variables override valid file values. `RuntimeSettings` is a `Copy`
+bundle passed through the loop.
 
 Environment overrides:
 
@@ -409,48 +828,125 @@ Navigation mode (`startup.nav_mode`) is config-file only: `paged` or `infinite`.
 | `~/.config/pincer-cli/state.json` | Feed, page, selection, recent story IDs, read history, bookmarks. |
 | `~/.config/pincer-cli/cache/` | Story-page and comment disk cache. |
 
-State is written on clean exit. Persisted fields use `#[serde(default)]` so older
-state files keep loading; unknown/missing fields fall back safely.
+```json
+// state.json (shape)
+{
+  "feed": "Hottest",
+  "page": 1,
+  "selected": 3,
+  "recent_story_ids": ["abc123", "41234567"],
+  "read_stories": ["lobsters:abc123", "hn:41234567"],
+  "bookmarks": [
+    {
+      "short_id": "abc123",
+      "title": "Example story",
+      "url": "https://example.com/story",
+      "score": 42,
+      "comment_count": 7,
+      "tags": ["rust"],
+      "submitter_user": "alice",
+      "comments_url": "https://lobste.rs/s/abc123",
+      "description_plain": "",
+      "feed": "Hottest"
+    }
+  ]
+}
+```
 
-## Error handling and UX
+Persisted fields use `#[serde(default)]` so older state files keep loading;
+unknown fields are ignored.
 
-- Errors become status messages with an `[ERROR]` prefix and a recovery hint
-  (`r` retry, `Esc` back, `o` browser).
-- Loading states show a spinner and a `[LOADING]` prefix; partial comment loads
-  update the UI as they arrive.
-- The All feed degrades to one provider if the other fails.
-- Canceled comment loads still populate the cache so re-entering is instant.
-- Browser-open failures are reported instead of panicking.
+## 16. Error handling and recovery
 
-## Testing
+| Situation | Behavior |
+|---|---|
+| Story fetch fails | `[ERROR]` status + "press r to retry"; page 1 fallback for page > 1 on 404/empty. |
+| One provider fails in `All` | Other provider's stories are shown. |
+| Both providers fail in `All` | Error status; retry available. |
+| Comments fetch fails | Loading ends with an error status; the comments pane shows an empty state. |
+| Comments load canceled | Final result is cached; UI is untouched. |
+| Article fetch/extract fails | Article error view with `r` retry, `o` browser, `Esc` back. |
+| Browser open fails | Error status message. |
+| Config parse fails | Warning status; built-in defaults are used. |
+| State parse fails | Warning status; session starts fresh. |
+| Disk cache unreadable | Silently ignored. |
+| Stale async result | Dropped by request/pending ID. |
 
-- **Unit tests** live beside the code: feed URL building, All-feed interleaving,
-  article extraction, state transitions, selection/unread mapping, cache
-  eviction, persistence round-trips, theme/config parsing, keymap bindings.
-- **Integration tests** render with `ratatui::TestBackend` and assert on the
-  frame buffer:
-  - `accessibility_quick_wins` — textual source/selection indicators.
-  - `article_view` — article rendering, errors, wrapping, search.
-  - `comments_pager`, `comments_wrap_and_scroll` — long-thread layout/scrolling.
-  - `infinite_scroll` — lookahead, append, feed switching.
-  - `read_bookmarks_themes` — markers, unread filter, bookmarks view, All feed,
-    theme colors.
-  - `ui_highlight` — comment highlighting.
-  - `ux_behavior` — feed switching, search, navigation behavior.
-- **Property tests** (`fuzz_app`, proptest) apply random operation sequences and
-  check invariants such as 1-based pages, in-bounds selection, and
-  infinite-only lookahead.
+## 17. Performance notes
 
-The project review loop (`scripts/review-loop.sh`) runs fmt check, strict
-clippy, the test suite, and `cargo audit`. CI runs the same checks in separate
-`test` and `audit` jobs.
+- **Idle CPU**: draws are skipped unless input arrived, a redraw was requested,
+  or a load is active; idle polling is 200 ms.
+- **List rendering** is O(visible stories) per frame; metadata fitting is linear
+  in row width.
+- **Comments** wrapped lines are rebuilt only when the width or comment set
+  changes, and are extended incrementally as progressive loads arrive; filtered
+  indices are cached. Rendering and navigation then work over line spans rather
+  than re-wrapping every frame.
+- **Filtered comment indices** are cached and invalidated by a dirty flag.
+- **Network concurrency** is bounded: 8 ways for HN items, configurable fan-out
+  for comment chunks, one request per page worker.
+- **Prefetch** is bounded by `prefetch_max_pages`; the mixed feed is excluded to
+  avoid doubling requests.
+- **Memory** is bounded by cache capacities and the 5 MiB article HTML cap.
+- **Progressive HN loading** clones the current comment prefix at each emit
+  threshold; very large threads pay some copying cost, traded for responsive
+  first paint.
 
-## Extending the app
+## 18. Security and robustness
+
+- HTTPS is handled by `reqwest` with rustls; the dependency audit is part of CI.
+- Article HTML is untrusted input parsed by `dom_smoothie`; extracted text is
+  rendered as plain text, never executed or interpreted as markup.
+- Article downloads are size-capped (5 MiB) and require a minimum readable
+  length.
+- Provider payloads are deserialized into typed structs; malformed JSON becomes a
+  status error, not a panic.
+- No credentials, cookies, or authenticated actions are supported.
+- Browser actions pass URLs to the OS opener as arguments (no shell).
+- Config, state, and cache live under `$HOME/.config/pincer-cli`.
+- The HTTP client is rebuilt when runtime timeouts change.
+
+## 19. Testing
+
+| Test binary | Focus |
+|---|---|
+| `accessibility_quick_wins` | Textual source/selection indicators, help/status visibility. |
+| `article_view` | Article rendering, loading/error states, wrapping, search. |
+| `comments_pager` | Pager-style movement through tall comments. |
+| `comments_wrap_and_scroll` | Long-thread wrapping and scroll bounds. |
+| `fuzz_app` | Proptest operation sequences and state invariants. |
+| `infinite_scroll` | Lookahead, append behavior, feed switching. |
+| `read_bookmarks_themes` | Markers, unread filter, bookmarks view, All feed, theme colors. |
+| `ui_highlight` | Comment selection/highlight rendering. |
+| `ux_behavior` | Feed switching, search, navigation behavior. |
+
+Unit tests live beside the code (feed URLs, All-feed merging, article extraction,
+state transitions, cache eviction, persistence round-trips, theme/config parsing,
+keymap bindings). Integration tests render with `ratatui::TestBackend` and
+assert on the frame buffer. Property tests apply random operations and check
+invariants such as 1-based pages, in-bounds selection, and infinite-only
+lookahead.
+
+## 20. CI and release
+
+```mermaid
+flowchart LR
+  Push["push / pull request"] --> CI["ci.yml"]
+  CI --> Test["test job<br/>fmt + clippy + tests"]
+  CI --> Audit["audit job<br/>cargo audit"]
+  Tag["version tag"] --> Release["release.yml"]
+  Release --> Artifacts["release artifacts<br/>provenance attestation<br/>main ancestry check"]
+```
+
+The local `scripts/review-loop.sh` runs the same code checks plus `cargo audit`.
+Actions are pinned to immutable SHAs in both workflows.
+
+## 21. Extending the app
 
 ### Add a provider/feed
 
-1. Add a `Feed` variant, `Source` mapping, label, endpoint, `as_str`, and
-   tab index in [`src/api.rs`](src/api.rs).
+1. Add a `Feed` variant, `Source` mapping, label, endpoint, `as_str`, and tab
+   index in [`src/api.rs`](src/api.rs).
 2. Implement single-page fetch (and a batch path if the provider supports it),
    including setting `Story.feed`.
 3. Handle the variant in `fetch_stories`, `fetch_stories_batch`, and
@@ -491,9 +987,9 @@ clippy, the test suite, and `cargo audit`. CI runs the same checks in separate
 2. Load it in `main()` and save it on exit; keep the field backward compatible.
 3. Add a round-trip test and document the file contents.
 
-## Invariants to preserve
+## 22. Invariants to preserve
 
-1. The UI thread does no network or blocking filesystem work.
+1. The UI thread does no network or blocking filesystem work while running.
 2. Loaders send data; only the main loop mutates `App`.
 3. `selected` indexes the visible list, not the raw list.
 4. Open comments/article always resolve through `current_story`.
@@ -504,12 +1000,14 @@ clippy, the test suite, and `cargo audit`. CI runs the same checks in separate
 9. The renderer must not request redraws from inside `draw`.
 10. New persisted fields must remain backward compatible via serde defaults.
 
-## Known limitations and tradeoffs
+## 23. Known limitations and future work
 
 - **Comment/article caches are keyed by `short_id` only.** A Lobsters ID and an
   HN ID that collide numerically could share a cache entry. Read/bookmark state
   is source-keyed and unaffected. This is a rare edge case left as-is for
   simplicity.
+- **The disk cache is startup-oriented and unbounded.** Only page 1 of concrete
+  feeds and recent comments are read back; files accumulate until cleared.
 - **`All` mixes only Hottest + HN Top.** It is a rank interleave, not a unified
   hotness score, and does not deduplicate the same URL submitted to both sites.
 - **No authentication.** Voting, submitting, and posting are out of scope.
@@ -517,10 +1015,31 @@ clippy, the test suite, and `cargo audit`. CI runs the same checks in separate
   paywalls and JavaScript-only content fall back to the browser.
 - **No mouse support.** The app is keyboard-first by design.
 - **HOME-based paths only.** Config/state/cache do not honor `XDG_*` overrides.
-- **State is saved on clean exit.** A crash loses the current session selection
-  (read history and bookmarks are only as current as the last save).
+- **State is saved on clean exit.** A crash loses the current session selection.
+- **The article size cap is checked after download**, so a very large response
+  can still consume memory before being rejected.
 - **Optional HTTP/3 dependencies remain in `Cargo.lock`.** `quinn` is not
   compiled unless reqwest's `http3` feature is enabled, but audit still scans it.
+- **No live-network tests.** The suite is deterministic; provider behavior is
+  verified manually.
+
+Possible follow-ups: source-scoped cache keys, configurable cache directories
+and pruning, URL deduplication in `All`, authenticated actions, mouse support,
+and fixture-driven extraction tests.
+
+## 24. Glossary
+
+| Term | Meaning |
+|---|---|
+| Feed | A named source list (`Hottest`, `Newest`, `HnTop`, `HnNew`, or mixed `All`). |
+| Source | Provider behind a feed (`Lobsters` or `HackerNews`). |
+| Fresh / stale | Cache age bands (under 60 s / under 300 s). |
+| Serve-while-revalidate | Show cached data immediately, then refresh it in the background. |
+| Visible list | The story list after applying the unread filter; `selected` indexes this. |
+| Pinned story | `current_story`, the story whose comments/article are open. |
+| Span | A `CommentSpan` describing one comment block's line range. |
+| Tick | One iteration of the terminal loop. |
+| Effect | I/O or status work (load, refresh, browser open) rather than a UI mode. |
 
 ## Related documents
 

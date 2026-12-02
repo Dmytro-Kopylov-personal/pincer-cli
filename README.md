@@ -167,11 +167,11 @@ and performs article extraction; `ui.rs` renders. Network results arrive over
 channels and are applied only if still current. Caches are bounded in memory and
 backed by an on-disk cache with TTL-based revalidation.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the detailed design: runtime loop and
-redraw discipline, flow state machine, per-feed state and infinite scroll,
-read/bookmark identity, All-feed merging, caching/prefetch policy, article
-pipeline, themes, testing strategy, extension guide, invariants, and known
-limitations.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the detailed design with Mermaid
+diagrams: system context and module graph, runtime loop and concurrency model,
+flow state machine, data model/identity, story loading and caching/prefetch,
+All-feed merging, comments/article pipelines, rendering, configuration,
+testing, extension guides, invariants, and known limitations.
 
 ## Documentation
 

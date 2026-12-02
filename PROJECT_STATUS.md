@@ -91,8 +91,9 @@ Detailed design, invariants, and extension guidance:
 ## Documentation
 
 - [README.md](README.md) — features, controls, configuration.
-- [ARCHITECTURE.md](ARCHITECTURE.md) — runtime model, state machine, caching,
-  fetching, rendering, testing, invariants, and extension guide.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — detailed internals with Mermaid diagrams:
+  runtime model, state machine, caching, fetching, rendering, testing,
+  invariants, and extension guide.
 - [CHANGELOG.md](CHANGELOG.md) — change history.
 - [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow and checks.
 
