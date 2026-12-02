@@ -2,7 +2,7 @@
 
 Terminal client for Lobsters and Hacker News.
 
-Supports story listing, threaded comments, search, paging, and browser-open actions.
+Supports story listing, a unified mixed feed, threaded comments, an in-terminal article reader, search, read tracking, bookmarks, paging/infinite scroll, and browser-open actions.
 
 ## Screenshots
 
@@ -22,27 +22,32 @@ Supports story listing, threaded comments, search, paging, and browser-open acti
 
 ## Features
 
-- **Story feeds**: Lobsters (Hottest/Newest) + HN (Top/New)
-- **Paging**: `[` / `]` or `PgUp` / `PgDn`
+- **Story feeds**: Lobsters (Hottest/Newest) + HN (Top/New), plus a unified **All** feed that interleaves both sources by rank; numbered feed tabs (`1`-`5`) and `Tab` cycling
+- **Navigation modes**: paged or infinite scroll (`m` toggles), with background prefetch and serve-while-revalidate caching
+- **Article reader**: press `a` to open the linked article as readable text inside the terminal — the page is fetched in a background thread and reduced to its readable body (readability extraction, cached; paywalled/JS-only sites show a recovery hint)
+- **Read tracking**: opening comments, the article, or the link/thread in a browser marks a story read (`✓` marker, dimmed title); `u` hides read stories; history persists across restarts
+- **Bookmarks**: `s` saves/unsaves the selected story and `B` opens the saved-stories view, persisted across restarts with enough metadata to browse offline
 - **Threaded comments** with readable indentation + wrapping
 - **Comment tools**: search (`/`), next match (`n`), collapse (`z`), high-score jump (`H`)
 - **Open in browser**:
   - story link (`o`)
   - comments thread (`b`)
   - selected comment permalink (`c`)
+- **Themes**: `dark` (default), `light`, and `ansi` (16-color only) built-in, configurable
 - **Performance behavior**:
-  - non-blocking comment loading
+  - non-blocking comment/article loading
   - progressive HN comment loading (quick preview, then full thread)
-  - cached comment/story data + background page prefetch
+  - cached comment/story/article data + background page prefetch
   - clear status + recovery hints
   - help overlay (`?`)
 - **Accessibility**:
   - visible selected marker (`▶`) in comments
-  - source indicators include text tokens (`[L]` / `[H]` and `SRC:L` / `SRC:H`) so source does not rely on color
+  - non-color read (`✓`) and bookmark (`★`) cues in the story list
+  - source indicators include text tokens (`[L]` / `[H]` / `[A]` and `SRC:L` / `SRC:H` / `SRC:A`) so source does not rely on color
   - optional high-contrast mode
-- **Startup defaults**: Lobsters Hottest, page 1 (configurable)
-- **State persistence** across restarts (selection; optional feed/page restore)
-- **Explicit flow state machine** for list, comments, search, help, and quit
+- **Startup defaults**: Lobsters Hottest, page 1, paged mode (configurable)
+- **State persistence** across restarts (selection, read history, bookmarks; optional feed/page restore)
+- **Explicit flow state machine** for list, comments, article, search, help, and quit
 
 ---
 
@@ -74,12 +79,30 @@ cargo build --release
 
 - `j` / `k` or `↓` / `↑`: move selection
 - `g` / `G`: top / bottom
-- `Tab`: switch feed/source (Lobsters/HN variants)
+- `Tab`: cycle feeds (All, Lobsters Hottest/Newest, HN Top/New)
+- `1`-`5`: jump to feed tab (`1`=All, `2`=Lobsters Hottest, `3`=Lobsters Newest, `4`=HN Top, `5`=HN New)
+- `m`: toggle paged / infinite-scroll navigation
 - `r`: refresh current feed/page
-- `[` / `]` or `PgUp` / `PgDn`: previous / next page
+- `[` / `]` or `PgUp` / `PgDn`: previous / next page (paged mode) or jump a screen (infinite mode)
 - `Enter`: open selected story comments
+- `a`: open the selected story's article as readable text
 - `o`: open selected story URL in browser
 - `b`: open selected story thread in its source site
+- `s`: bookmark / unbookmark the selected story
+- `B`: toggle the bookmarks view
+- `u`: hide / show read stories
+- `Esc`: leave the bookmarks view, or quit from the feed
+
+### Article view
+
+- `j` / `k` or `↓` / `↑`: scroll one line
+- `PgDn` / `PgUp` or `Space`: scroll one page
+- `g` / `G`: top / bottom
+- `/`: search within the article
+- `n`: next search match
+- `o`: open the original page in browser
+- `r`: reload (re-fetch + re-extract)
+- `Esc`: back to list
 
 ### Comments view
 
@@ -95,6 +118,7 @@ cargo build --release
 ### Global
 
 - `?`: toggle help overlay
+- `m`: toggle navigation mode
 - `p`: toggle profiling info in status line
 - `q`: quit
 
@@ -109,31 +133,39 @@ The app uses a small explicit state machine:
 | `List` | story feed browsing |
 | `Comments` | story comments browsing |
 | `SearchingComments` | in-comment search input |
+| `Article` | article reader |
+| `SearchingArticle` | in-article search input |
 | `Help*` | help overlay on top of the current base state |
 | `Quitting` | terminal exit |
 
 Transitions are intentionally simple:
 
 - `List -> Comments` on `Enter`
+- `List -> Article` on `a`
 - `Comments -> SearchingComments` on `/`
-- `SearchingComments -> Comments` on `Enter` or `Esc`
+- `Article -> SearchingArticle` on `/`
+- `Searching* -> *` on `Enter` or `Esc`
 - `Any -> Help(base)` on `?`
 - `Help(base) -> base` on `?` or `Esc`
 - `Help(base) -> Quitting` on `q`
-- `Comments -> List` on `Esc` or `Backspace`
+- `Comments|Article -> List` on `Esc` or `Backspace`
 - `List -> Quitting` on `q`
 
-Loading, refreshes, browser opens, and comment fetches are modeled as effects rather than state.
+Loading, refreshes, browser opens, and comment/article fetches are modeled as effects rather than state.
+
+The bookmarks view reuses the `List` state and swaps the story source; it is not a separate flow state.
 
 ---
 
 ## Architecture
 
-- `src/main.rs`: terminal loop, input handling, flow transitions, comments loader thread/channel, persistence load/save hooks.
-- `src/app.rs`: app flow state machine, comments/wrap caches, search/collapse/profiling state, selection/navigation helpers.
-- `src/api.rs`: provider adapters for Lobsters + HN, shared `OnceLock` client, timeout/retry logic, and permalink helpers.
-- `src/state.rs`: persisted local state load/save (`selected`; startup defaults to Lobsters Hottest page 1).
-- `src/ui.rs`: ratatui rendering for list/comments/status + help overlay.
+- `src/main.rs`: terminal loop, input handling, flow transitions, background loaders (stories/comments/article), persistence load/save hooks.
+- `src/app.rs`: app flow state machine, comments/wrap caches, article state, search/collapse/profiling state, read tracking + unread filter, bookmarks view, selection/navigation helpers.
+- `src/api.rs`: provider adapters for Lobsters + HN, mixed-feed merging, HTTP fetch, article readability extraction, timeout/retry logic, and permalink helpers.
+- `src/cache.rs`: TTL story caches plus on-disk story/comments cache.
+- `src/settings.rs`: config + environment resolution.
+- `src/state.rs`: persisted local state load/save (selection, read history, bookmarks; startup defaults to Lobsters Hottest page 1).
+- `src/ui.rs`: ratatui rendering for list/comments/article/status + help overlay, theme palettes (dark/light/ansi).
 - `tests/*.rs`: render-oriented regression tests via `ratatui::TestBackend`.
 
 ---
@@ -150,7 +182,8 @@ Set preset in `~/.config/pincer-cli/config.json`:
   "startup": {
     "feed": "hottest",
     "page": 1,
-    "restore_feed_page": false
+    "restore_feed_page": false,
+    "nav_mode": "paged"
   },
   "performance": {
     "prefetch_max_pages": 20,
@@ -165,7 +198,8 @@ Set preset in `~/.config/pincer-cli/config.json`:
     "retry_backoff_ms": 200
   },
   "ui": {
-    "high_contrast": false
+    "high_contrast": false,
+    "theme": "dark"
   }
 }
 ```
@@ -173,14 +207,17 @@ Set preset in `~/.config/pincer-cli/config.json`:
 Supported values:
 - `"vim"` (default)
 - `"plain"`
-- `startup.feed`: `"hottest"`, `"newest"`, `"hn-top"`, `"hn-new"`
+- `startup.feed`: `"all"`, `"hottest"`, `"newest"`, `"hn-top"`, `"hn-new"`
+- `startup.nav_mode`: `"paged"` (default), `"infinite"`
+- `ui.theme`: `"dark"` (default), `"light"`, `"ansi"` (16-color only)
 
 You can also override by environment variable:
 
 ```bash
 PINCER_KEYMAP=plain cargo run
-PINCER_STARTUP_FEED=hn-top PINCER_STARTUP_PAGE=1 cargo run
+PINCER_STARTUP_FEED=all PINCER_STARTUP_PAGE=1 cargo run
 PINCER_STARTUP_RESTORE_FEED_PAGE=true cargo run
+PINCER_THEME=light cargo run
 PINCER_PREFETCH_MAX_PAGES=30 cargo run
 PINCER_HN_PROGRESSIVE_INITIAL_COMMENTS=12 PINCER_HN_PROGRESSIVE_STEP_COMMENTS=24 cargo run
 PINCER_HN_COMMENTS_FETCH_CONCURRENCY=16 cargo run
@@ -190,16 +227,29 @@ PINCER_HTTP_RETRY_ATTEMPTS=3 PINCER_HTTP_RETRY_BACKOFF_MS=250 cargo run
 
 ### High contrast mode
 
+High contrast overrides the selected theme with a black-and-white palette:
+
 ```bash
 PINCER_HIGH_CONTRAST=1 cargo run
 ```
+
+### Themes
+
+```json
+{ "ui": { "theme": "light" } }
+```
+
+`dark` is tuned for dark terminals, `light` for dark-on-light terminals, and
+`ansi` uses only the 16 ANSI colors so the UI follows the terminal's own
+palette. Override at runtime with `PINCER_THEME=dark|light|ansi`.
 
 ---
 
 ## Data files
 
-- App state: `~/.config/pincer-cli/state.json`
+- App state: `~/.config/pincer-cli/state.json` (feed/page/selection, recent stories, read history, bookmarks)
 - Config: `~/.config/pincer-cli/config.json`
+- Cache: `~/.config/pincer-cli/cache/`
 
 ---
 
@@ -210,6 +260,9 @@ PINCER_HIGH_CONTRAST=1 cargo run
 
 - **No stories shown**  
   Check network access to Lobsters/Hacker News endpoints, then press `r`.
+
+- **Article shows "Could not load the article"**  
+  The site may be paywalled or JavaScript-only. Press `o` to open it in a browser, or `r` to retry extraction.
 
 - **A browser action failed**  
   Confirm your OS has a default browser configured.

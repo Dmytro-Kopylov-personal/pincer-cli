@@ -83,7 +83,15 @@ pub fn save_stories_to_disk_bg(feed: Feed, page: u32, stories: Vec<Story>) {
 pub fn load_stories_from_disk(feed: Feed, page: u32) -> Option<CachedStories> {
     let path = stories_cache_path(feed, page).ok()?;
     let json = fs::read_to_string(path).ok()?;
-    let saved: SavedStories = serde_json::from_str(&json).ok()?;
+    let mut saved: SavedStories = serde_json::from_str(&json).ok()?;
+    // Cache files written before per-story source tags existed deserialize the
+    // feed as the default. Restore it from the cache key for concrete feeds;
+    // mixed-feed entries already carry each story's real source.
+    if !feed.is_mixed() {
+        for story in &mut saved.stories {
+            story.feed = feed;
+        }
+    }
     Some(CachedStories::new(saved.stories))
 }
 

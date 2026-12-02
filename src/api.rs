@@ -8,6 +8,11 @@ use std::time::Duration;
 const USER_AGENT: &str =
     "pincer-cli (terminal news client; https://github.com/Dmytro-Kopylov-personal/pincer-cli)";
 const HN_PAGE_SIZE: usize = 25;
+/// Upper bound for article HTML downloads; anything larger is refused.
+const MAX_ARTICLE_HTML_BYTES: usize = 5 * 1024 * 1024;
+/// Minimum extracted article length; below this the page is considered
+/// unreadable (paywall, JavaScript-only site, or a non-article page).
+const MIN_ARTICLE_TEXT_CHARS: usize = 40;
 static HTTP_CLIENT: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
 static API_RUNTIME_CONFIG: Mutex<ApiRuntimeConfig> = Mutex::new(ApiRuntimeConfig {
     connect_timeout_ms: 5_000,
@@ -62,6 +67,17 @@ pub struct Story {
     pub tags: Vec<String>,
     pub submitter_user: String,
     pub comments_url: String,
+    /// Plain-text story body. Lobsters includes this inline in story list
+    /// payloads; Hacker News story bodies are fetched separately and this
+    /// stays empty for link posts.
+    #[serde(default)]
+    pub description_plain: String,
+    /// The concrete feed this story came from. Provider payloads do not carry
+    /// it, so fetchers fill it in after deserializing. Mixed feeds (`All`)
+    /// still yield stories with a concrete feed, which keeps permalinks and
+    /// comment fetching unambiguous.
+    #[serde(default)]
+    pub feed: Feed,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -82,20 +98,129 @@ pub struct StoryDetail {
     pub comments: Vec<Comment>,
 }
 
+/// The readable body of a linked news article, extracted from its HTML page.
+#[derive(Debug, Clone)]
+pub struct ArticleText {
+    pub title: String,
+    pub text: String,
+}
+
+/// Fetches a linked story URL and extracts the readable article body.
+///
+/// Transport errors (timeouts, HTTP status, network hiccups) are retried per
+/// the runtime config; extraction itself is not retried since it would fail
+/// deterministically again.
+pub fn fetch_article(url: &str) -> anyhow::Result<ArticleText> {
+    let html = fetch_text_with_retry(url)?;
+    extract_article_text(&html, url)
+}
+
+/// Extracts the readable article body from an HTML page using the
+/// dom_smoothie readability port. Kept free of I/O so it can be unit tested.
+pub fn extract_article_text(html: &str, url: &str) -> anyhow::Result<ArticleText> {
+    let config = dom_smoothie::Config {
+        text_mode: dom_smoothie::TextMode::Formatted,
+        ..Default::default()
+    };
+    let mut readability = dom_smoothie::Readability::new(html, Some(url), Some(config))
+        .map_err(|err| anyhow::anyhow!("article extraction failed: {err}"))?;
+    let article = readability
+        .parse()
+        .map_err(|err| anyhow::anyhow!("article extraction failed: {err}"))?;
+    let mut text = article.text_content.trim().to_string();
+    // The extracted body usually opens with the <h1>; drop it since the
+    // article view already shows the title in its header.
+    let title_trimmed = article.title.trim();
+    if !title_trimmed.is_empty() {
+        if let Some(rest) = text
+            .strip_prefix(title_trimmed)
+            .map(str::trim_start)
+            .or_else(|| {
+                text.lines().next().and_then(|first| {
+                    first
+                        .eq_ignore_ascii_case(title_trimmed)
+                        .then(|| text[first.len()..].trim_start())
+                })
+            })
+        {
+            text = rest.to_string();
+        }
+    }
+    if text.chars().count() < MIN_ARTICLE_TEXT_CHARS {
+        anyhow::bail!(
+            "no readable article content found (the site may require JavaScript or a login)"
+        );
+    }
+    Ok(ArticleText {
+        title: article.title,
+        text,
+    })
+}
+
+fn fetch_text_with_retry(url: &str) -> anyhow::Result<String> {
+    let client = http_client()?;
+    let cfg = runtime_config();
+    let max_attempts = cfg.retry_attempts.max(1);
+    let mut last_error: Option<anyhow::Error> = None;
+
+    for attempt in 1..=max_attempts {
+        match client.get(url).send() {
+            Ok(resp) => match resp.error_for_status() {
+                Ok(ok) => {
+                    let html = ok.text()?;
+                    if html.len() > MAX_ARTICLE_HTML_BYTES {
+                        anyhow::bail!("article page is too large to fetch");
+                    }
+                    return Ok(html);
+                }
+                Err(e) => last_error = Some(e.into()),
+            },
+            Err(e) => last_error = Some(e.into()),
+        }
+        if attempt < max_attempts {
+            let delay = cfg
+                .retry_backoff_ms
+                .saturating_mul(2u64.saturating_pow(attempt as u32 - 1))
+                .min(5000);
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("request failed without error details")))
+}
+
 pub fn comment_permalink_url(feed: Feed, story_short_id: &str, comment_short_id: &str) -> String {
     match feed.source() {
-        Source::Lobsters => format!("https://lobste.rs/s/{story_short_id}#c_{comment_short_id}"),
-        Source::HackerNews => format!("https://news.ycombinator.com/item?id={comment_short_id}"),
+        // Stories always carry a concrete feed; the mixed feed never reaches
+        // permalink building because each merged story keeps its own source.
+        Some(Source::HackerNews) | None => {
+            format!("https://news.ycombinator.com/item?id={comment_short_id}")
+        }
+        Some(Source::Lobsters) => {
+            format!("https://lobste.rs/s/{story_short_id}#c_{comment_short_id}")
+        }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Feed {
+    /// Mixed feed: Lobsters Hottest and HN Top, interleaved by rank.
+    All,
+    #[default]
     Hottest,
     Newest,
     HnTop,
     HnNew,
 }
+
+/// Feed order used by the numbered list-view tabs (`1`-`5`).
+pub const TAB_FEEDS: [Feed; 5] = [
+    Feed::All,
+    Feed::Hottest,
+    Feed::Newest,
+    Feed::HnTop,
+    Feed::HnNew,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
@@ -104,15 +229,22 @@ pub enum Source {
 }
 
 impl Feed {
-    pub fn source(&self) -> Source {
+    /// Provider for a concrete feed. `None` means the feed mixes providers.
+    pub fn source(&self) -> Option<Source> {
         match self {
-            Feed::Hottest | Feed::Newest => Source::Lobsters,
-            Feed::HnTop | Feed::HnNew => Source::HackerNews,
+            Feed::All => None,
+            Feed::Hottest | Feed::Newest => Some(Source::Lobsters),
+            Feed::HnTop | Feed::HnNew => Some(Source::HackerNews),
         }
+    }
+
+    pub fn is_mixed(&self) -> bool {
+        matches!(self, Feed::All)
     }
 
     pub fn endpoint(&self) -> &'static str {
         match self {
+            Feed::All => "",
             Feed::Hottest => "hottest",
             Feed::Newest => "newest",
             Feed::HnTop => "topstories",
@@ -122,6 +254,7 @@ impl Feed {
 
     pub fn label(&self) -> &'static str {
         match self {
+            Feed::All => "All: Lobsters + HN",
             Feed::Hottest => "Lobsters: Hottest",
             Feed::Newest => "Lobsters: Newest",
             Feed::HnTop => "HN: Top",
@@ -131,15 +264,26 @@ impl Feed {
 
     pub fn cycle(&self) -> Feed {
         match self {
+            Feed::All => Feed::Hottest,
             Feed::Hottest => Feed::Newest,
             Feed::Newest => Feed::HnTop,
             Feed::HnTop => Feed::HnNew,
-            Feed::HnNew => Feed::Hottest,
+            Feed::HnNew => Feed::All,
         }
+    }
+
+    /// Zero-based numbered-tab index (`1` on the keyboard) for this feed.
+    pub fn tab_index(self) -> Option<usize> {
+        TAB_FEEDS.iter().position(|feed| *feed == self)
+    }
+
+    pub fn from_tab_index(index: usize) -> Option<Feed> {
+        TAB_FEEDS.get(index).copied()
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Feed::All => "all",
             Feed::Hottest => "hottest",
             Feed::Newest => "newest",
             Feed::HnTop => "hn-top",
@@ -153,21 +297,70 @@ impl FromStr for Feed {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "all" | "mixed" | "combined" => Ok(Self::All),
             "hottest" | "lobsters-hottest" | "lobsters:hottest" => Ok(Self::Hottest),
             "newest" | "lobsters-newest" | "lobsters:newest" => Ok(Self::Newest),
             "hn-top" | "hntop" | "top" | "topstories" | "hn:top" => Ok(Self::HnTop),
             "hn-new" | "hnnew" | "new" | "newstories" | "hn:new" => Ok(Self::HnNew),
             _ => Err(format!(
-                "unknown feed '{s}' (expected hottest, newest, hn-top, or hn-new)"
+                "unknown feed '{s}' (expected all, hottest, newest, hn-top, or hn-new)"
             )),
         }
     }
 }
 
 pub fn fetch_stories(feed: Feed, page: u32) -> anyhow::Result<Vec<Story>> {
-    match feed.source() {
-        Source::Lobsters => fetch_lobsters_stories(feed, page),
-        Source::HackerNews => fetch_hn_stories(feed, page),
+    match feed {
+        Feed::All => fetch_all_stories(page),
+        Feed::Hottest | Feed::Newest => fetch_lobsters_stories(feed, page),
+        Feed::HnTop | Feed::HnNew => fetch_hn_stories(feed, page),
+    }
+}
+
+/// Fetches Lobsters Hottest and HN Top for one page and interleaves them by
+/// rank, so the mixed feed alternates sources instead of letting one site's
+/// score scale dominate. A single provider failing still yields the other.
+fn fetch_all_stories(page: u32) -> anyhow::Result<Vec<Story>> {
+    let (lobsters, hacker_news) = thread::scope(|scope| {
+        let lobsters = scope.spawn(|| fetch_lobsters_stories(Feed::Hottest, page));
+        let hacker_news = scope.spawn(|| fetch_hn_stories(Feed::HnTop, page));
+        (lobsters.join(), hacker_news.join())
+    });
+    let lobsters = lobsters.map_err(|_| anyhow::anyhow!("Lobsters fetch worker panicked"))?;
+    let hacker_news = hacker_news.map_err(|_| anyhow::anyhow!("HN fetch worker panicked"))?;
+    merge_all_results(lobsters, hacker_news)
+}
+
+fn merge_all_results(
+    lobsters: anyhow::Result<Vec<Story>>,
+    hacker_news: anyhow::Result<Vec<Story>>,
+) -> anyhow::Result<Vec<Story>> {
+    match (lobsters, hacker_news) {
+        (Ok(lobsters), Ok(hacker_news)) => Ok(interleave_stories(lobsters, hacker_news)),
+        (Ok(lobsters), Err(_)) => Ok(lobsters),
+        (Err(_), Ok(hacker_news)) => Ok(hacker_news),
+        (Err(error), Err(_)) => Err(error),
+    }
+}
+
+/// Alternates elements from two rank-ordered lists, favouring neither source.
+fn interleave_stories(lobsters: Vec<Story>, hacker_news: Vec<Story>) -> Vec<Story> {
+    let mut lobsters = lobsters.into_iter();
+    let mut hacker_news = hacker_news.into_iter();
+    let mut merged = Vec::with_capacity(lobsters.len() + hacker_news.len());
+    loop {
+        let mut pushed = false;
+        if let Some(story) = lobsters.next() {
+            merged.push(story);
+            pushed = true;
+        }
+        if let Some(story) = hacker_news.next() {
+            merged.push(story);
+            pushed = true;
+        }
+        if !pushed {
+            return merged;
+        }
     }
 }
 
@@ -177,8 +370,18 @@ pub fn fetch_stories_batch(
     start_page: u32,
     count: u32,
 ) -> Vec<anyhow::Result<Vec<Story>>> {
+    if feed.is_mixed() {
+        // Fetch both providers' batches, then interleave matching pages.
+        let lobsters = fetch_stories_batch(Feed::Hottest, start_page, count);
+        let hacker_news = fetch_stories_batch(Feed::HnTop, start_page, count);
+        return lobsters
+            .into_iter()
+            .zip(hacker_news)
+            .map(|(lobsters, hacker_news)| merge_all_results(lobsters, hacker_news))
+            .collect();
+    }
     match feed.source() {
-        Source::Lobsters => {
+        Some(Source::Lobsters) => {
             // Lobsters pages are independent — fetch in parallel with scoped threads
             let mut results = Vec::with_capacity(count as usize);
             thread::scope(|scope| {
@@ -195,7 +398,7 @@ pub fn fetch_stories_batch(
             });
             results
         }
-        Source::HackerNews => {
+        Some(Source::HackerNews) => {
             // HN returns all IDs in one call — fetch once
             let ids_url = format!(
                 "https://hacker-news.firebaseio.com/v0/{}.json",
@@ -250,6 +453,14 @@ pub fn fetch_stories_batch(
                                                 .by
                                                 .unwrap_or_else(|| String::from("unknown")),
                                             comments_url,
+                                            // Ask/Show/Launch HN posts carry their
+                                            // body as item text.
+                                            description_plain: item
+                                                .text
+                                                .as_deref()
+                                                .map(html_to_plain_text)
+                                                .unwrap_or_default(),
+                                            feed,
                                         });
                                     }
                                     Ok(_) => {}
@@ -270,13 +481,15 @@ pub fn fetch_stories_batch(
             });
             results
         }
+        None => Vec::new(),
     }
 }
 
 pub fn fetch_story_detail(feed: Feed, short_id: &str) -> anyhow::Result<StoryDetail> {
     match feed.source() {
-        Source::Lobsters => fetch_lobsters_story_detail(short_id),
-        Source::HackerNews => fetch_hn_story_detail(short_id),
+        Some(Source::Lobsters) => fetch_lobsters_story_detail(short_id),
+        Some(Source::HackerNews) => fetch_hn_story_detail(short_id),
+        None => anyhow::bail!("comments require a concrete story source, not a mixed feed"),
     }
 }
 
@@ -291,13 +504,14 @@ where
     F: FnMut(StoryDetail),
 {
     match feed.source() {
-        Source::Lobsters => fetch_lobsters_story_detail(short_id),
-        Source::HackerNews => fetch_hn_story_detail_progressive(
+        Some(Source::Lobsters) => fetch_lobsters_story_detail(short_id),
+        Some(Source::HackerNews) => fetch_hn_story_detail_progressive(
             short_id,
             first_chunk_size,
             next_chunk_size,
             &mut on_partial,
         ),
+        None => anyhow::bail!("comments require a concrete story source, not a mixed feed"),
     }
 }
 
@@ -347,7 +561,13 @@ fn http_client() -> anyhow::Result<reqwest::blocking::Client> {
 
 fn fetch_lobsters_stories(feed: Feed, page: u32) -> anyhow::Result<Vec<Story>> {
     let url = stories_feed_url(feed, page);
-    get_json_with_retry::<Vec<Story>>(&url)
+    let mut stories = get_json_with_retry::<Vec<Story>>(&url)?;
+    // Lobsters payloads do not carry the feed; tag every story with the feed
+    // it was requested from so bookmarks/mixed feeds keep a concrete source.
+    for story in &mut stories {
+        story.feed = feed;
+    }
+    Ok(stories)
 }
 
 fn fetch_lobsters_story_detail(short_id: &str) -> anyhow::Result<StoryDetail> {
@@ -360,6 +580,9 @@ fn stories_feed_url(feed: Feed, page: u32) -> String {
         format!("https://lobste.rs/{}.json", feed.endpoint())
     } else {
         match feed {
+            // The mixed feed has no single Lobsters endpoint; fetching it
+            // never reaches this helper (see `fetch_stories`).
+            Feed::All => String::new(),
             Feed::Hottest => format!("https://lobste.rs/page/{}.json", page),
             Feed::Newest => format!("https://lobste.rs/newest/page/{}.json", page),
             Feed::HnTop | Feed::HnNew => {
@@ -425,6 +648,13 @@ fn fetch_hn_stories(feed: Feed, page: u32) -> anyhow::Result<Vec<Story>> {
                     tags: vec![String::from("hn")],
                     submitter_user: item.by.unwrap_or_else(|| String::from("unknown")),
                     comments_url,
+                    // Ask/Show/Launch HN posts carry their body as item text.
+                    description_plain: item
+                        .text
+                        .as_deref()
+                        .map(html_to_plain_text)
+                        .unwrap_or_default(),
+                    feed,
                 });
             }
             Ok(_) => {} // not a story or deleted
@@ -754,7 +984,25 @@ fn html_to_plain_text(input: &str) -> String {
 mod tests {
     use std::str::FromStr;
 
-    use super::{comment_permalink_url, stories_feed_url, Feed};
+    use super::{
+        comment_permalink_url, extract_article_text, interleave_stories, stories_feed_url, Feed,
+        Story, TAB_FEEDS,
+    };
+
+    fn story(id: &str, feed: Feed) -> Story {
+        Story {
+            short_id: id.to_string(),
+            title: format!("story {id}"),
+            url: format!("https://example.com/{id}"),
+            score: 1,
+            comment_count: 1,
+            tags: Vec::new(),
+            submitter_user: "u".to_string(),
+            comments_url: format!("https://example.com/{id}/c"),
+            description_plain: String::new(),
+            feed,
+        }
+    }
 
     #[test]
     fn comment_permalink_uses_story_and_comment_short_ids() {
@@ -789,17 +1037,115 @@ mod tests {
     }
 
     #[test]
-    fn feed_cycle_includes_hacker_news_variants() {
+    fn feed_cycle_includes_all_and_hacker_news_variants() {
+        assert_eq!(Feed::All.cycle(), Feed::Hottest);
         assert_eq!(Feed::Hottest.cycle(), Feed::Newest);
         assert_eq!(Feed::Newest.cycle(), Feed::HnTop);
         assert_eq!(Feed::HnTop.cycle(), Feed::HnNew);
-        assert_eq!(Feed::HnNew.cycle(), Feed::Hottest);
+        assert_eq!(Feed::HnNew.cycle(), Feed::All);
+    }
+
+    #[test]
+    fn numbered_tabs_cover_all_five_feeds() {
+        assert_eq!(
+            TAB_FEEDS,
+            [
+                Feed::All,
+                Feed::Hottest,
+                Feed::Newest,
+                Feed::HnTop,
+                Feed::HnNew
+            ]
+        );
+        assert_eq!(Feed::from_tab_index(0), Some(Feed::All));
+        assert_eq!(Feed::from_tab_index(4), Some(Feed::HnNew));
+        assert_eq!(Feed::from_tab_index(5), None);
+        assert_eq!(Feed::HnNew.tab_index(), Some(4));
+    }
+
+    #[test]
+    fn mixed_feed_interleaves_stories_by_rank() {
+        let lobsters = vec![story("l1", Feed::Hottest), story("l2", Feed::Hottest)];
+        let hacker_news = vec![story("h1", Feed::HnTop), story("h2", Feed::HnTop)];
+        let merged = interleave_stories(lobsters, hacker_news);
+        let ids: Vec<&str> = merged.iter().map(|s| s.short_id.as_str()).collect();
+        assert_eq!(ids, ["l1", "h1", "l2", "h2"]);
+        assert_eq!(merged[0].feed, Feed::Hottest);
+        assert_eq!(merged[1].feed, Feed::HnTop);
+    }
+
+    #[test]
+    fn mixed_feed_interleave_tolerates_uneven_lists() {
+        let merged = interleave_stories(
+            vec![story("l1", Feed::Hottest)],
+            vec![story("h1", Feed::HnTop), story("h2", Feed::HnTop)],
+        );
+        let ids: Vec<&str> = merged.iter().map(|s| s.short_id.as_str()).collect();
+        assert_eq!(ids, ["l1", "h1", "h2"]);
     }
 
     #[test]
     fn feed_from_str_supports_common_aliases() {
         assert_eq!(Feed::from_str("hottest").ok(), Some(Feed::Hottest));
         assert_eq!(Feed::from_str("hn-top").ok(), Some(Feed::HnTop));
+        assert_eq!(Feed::from_str("all").ok(), Some(Feed::All));
+        assert_eq!(Feed::from_str("combined").ok(), Some(Feed::All));
         assert!(Feed::from_str("invalid-feed").is_err());
+    }
+
+    #[test]
+    fn story_feed_defaults_when_payload_omits_it() {
+        let json = r#"{
+            "short_id": "abc",
+            "title": "t",
+            "url": "u",
+            "score": 1,
+            "comment_count": 2,
+            "tags": [],
+            "submitter_user": "u",
+            "comments_url": "c"
+        }"#;
+        let story: Story = serde_json::from_str(json).unwrap();
+        assert_eq!(story.feed, Feed::Hottest);
+        assert!(story.description_plain.is_empty());
+    }
+
+    #[test]
+    fn article_extraction_keeps_body_and_drops_noise() {
+        let html = r#"<!doctype html>
+        <html><head><title>Example Article</title>
+        <script>var noise = "javascript noise that must not appear in the body";</script>
+        <style>.ad { display: none }</style></head>
+        <body>
+        <nav>Home About Contact</nav>
+        <div class="ad">Buy stuff now! Buy stuff now!</div>
+        <article>
+          <h1>Example Article</h1>
+          <p>First paragraph of the article body with enough words to be picked as content.</p>
+          <p>Second paragraph continues the article and adds more readable sentences here.</p>
+        </article>
+        <footer>Copyright 2026 Example Corp</footer>
+        </body></html>"#;
+
+        let article = extract_article_text(html, "https://example.com/story").unwrap();
+        assert_eq!(article.title, "Example Article");
+        assert!(
+            !article.text.starts_with("Example Article"),
+            "the extracted body must not repeat the title that the UI already shows"
+        );
+        assert!(article.text.contains("First paragraph of the article body"));
+        assert!(article.text.contains("Second paragraph"));
+        assert!(
+            !article.text.contains("javascript noise"),
+            "script contents must not leak into the extracted text"
+        );
+    }
+
+    #[test]
+    fn article_extraction_rejects_unreadable_pages() {
+        let html =
+            "<html><body><div class=\"paywall\">Please subscribe to continue.</div></body></html>";
+        let result = extract_article_text(html, "https://example.com/story");
+        assert!(result.is_err(), "short/noise pages should fail extraction");
     }
 }

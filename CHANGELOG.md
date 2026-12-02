@@ -7,6 +7,12 @@ All notable changes to this project are documented in this file.
 ### Added
 
 - Lobsters and Hacker News feed support.
+- Unified **All** feed that interleaves Lobsters Hottest and HN Top by rank, plus numbered feed tabs (`1`-`5`).
+- Paged and infinite-scroll navigation modes (`m` toggles), with background prefetch and serve-while-revalidate caching.
+- Article reader (`a` in list view): fetches the selected story's linked page in a background thread and extracts the readable article body (dom_smoothie readability), shown full-screen with line/page scrolling, in-article search with match highlighting, reload, and a browser-open fallback. Ask HN and Lobsters text posts render locally with no fetch. Articles are cached per story.
+- Read/unread tracking: stories are marked read when comments, the article, or the link/thread in a browser are opened (`✓` marker + muted title), with an unread-only filter (`u`) and persisted history.
+- Bookmarks: save/unsave the selected story (`s`), a bookmarks view (`B`), and persistence in `state.json`.
+- Themes: `dark`, `light`, and `ansi` (16-color) palettes via `ui.theme` in config or `PINCER_THEME`.
 - Progressive Hacker News comment loading.
 - Story-page background prefetch and cache reuse.
 - Startup/performance/network/UI runtime configuration via config file and environment variables.

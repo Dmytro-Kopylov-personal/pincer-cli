@@ -1,15 +1,20 @@
-use crate::api::{Comment, Feed, Story, StoryDetail};
+use crate::api::{ArticleText, Comment, Feed, Source, Story, StoryDetail};
 use crate::cache::CachedStories;
+use crate::config::Theme;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const COMMENTS_CACHE_CAPACITY: usize = 24;
 const STORIES_CACHE_CAPACITY: usize = 50;
+const ARTICLE_CACHE_CAPACITY: usize = 8;
 const INFINITE_SCROLL_LOOKAHEAD: usize = 15;
+/// Upper bound for persisted read history so state.json cannot grow forever.
+const READ_HISTORY_CAPACITY: usize = 2_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     List,
     Comments,
+    Article,
 }
 
 /// Explicit UI flow for the terminal app.
@@ -18,9 +23,13 @@ pub enum AppFlowState {
     List,
     Comments,
     SearchingComments,
+    Article,
+    SearchingArticle,
     HelpList,
     HelpComments,
     HelpSearchingComments,
+    HelpArticle,
+    HelpSearchingArticle,
     Quitting,
 }
 
@@ -28,6 +37,7 @@ pub enum AppFlowState {
 pub enum UiMode {
     List,
     Comments,
+    Article,
     Search,
     Help,
 }
@@ -109,6 +119,16 @@ pub struct App {
     pub stories: Vec<Story>,
     feed_states: HashMap<Feed, FeedState>,
     pub selected: usize,
+    /// Whether read stories are hidden from the feed list.
+    pub hide_read: bool,
+    read_story_keys: HashSet<String>,
+    read_order: VecDeque<String>,
+    /// Saved stories, persisted across restarts.
+    pub bookmarks: Vec<Story>,
+    /// Whether the list view currently shows bookmarks instead of the feed.
+    pub bookmarks_view: bool,
+    /// Selection to restore when leaving the bookmarks view.
+    feed_selected: usize,
     pub stories_loading: bool,
     flow: AppFlowState,
     pub comments: Vec<Comment>,
@@ -116,9 +136,33 @@ pub struct App {
     pub comments_loading: bool,
     pub pending_comment_story_id: Option<String>,
     comment_story_id: Option<String>,
+    /// The story whose comments/article are open. Kept separately from the
+    /// list selection so mixed/bookmarked feeds and filters cannot retarget an
+    /// in-flight view.
+    pub current_story: Option<Story>,
     comments_scroll: usize,
     comments_viewport_height: usize,
     pending_stories_request_id: u64,
+    /// The story whose article is (being) shown in the article view.
+    pub article_story_short_id: Option<String>,
+    pub article_loading: bool,
+    /// URL of the in-flight article fetch, if any.
+    pub article_pending_url: Option<String>,
+    pub article_title: String,
+    /// The article body as plain text; empty while loading or after a failed
+    /// fetch (the UI shows loading/error states from the flags).
+    article_text: String,
+    article_lines: Vec<String>,
+    article_lines_width: Option<usize>,
+    /// Top line of the visible article window.
+    pub article_scroll: usize,
+    /// Number of text rows visible in the article viewport (set by the UI
+    /// each frame, used to clamp scrolling and size page steps).
+    pub article_viewport: usize,
+    /// Active search query in the article view, if any.
+    pub article_active_search: Option<String>,
+    article_cache: HashMap<String, ArticleText>,
+    article_cache_order: VecDeque<String>,
     comments_cache: HashMap<String, StoryDetail>,
     comments_cache_order: VecDeque<String>,
     wrapped_comments_width: Option<usize>,
@@ -132,6 +176,7 @@ pub struct App {
     pub story_detail_title: String,
     pub status: String,
     pub high_contrast: bool,
+    pub theme: Theme,
     pub nav_mode: NavMode,
     pub needs_initial_load: bool,
     pub pending_refresh: bool,
@@ -154,6 +199,12 @@ impl App {
             page: 1,
             stories: Vec::new(),
             selected: 0,
+            hide_read: false,
+            read_story_keys: HashSet::new(),
+            read_order: VecDeque::new(),
+            bookmarks: Vec::new(),
+            bookmarks_view: false,
+            feed_selected: 0,
             stories_loading: false,
             flow: AppFlowState::List,
             comments: Vec::new(),
@@ -161,9 +212,22 @@ impl App {
             comments_loading: false,
             pending_comment_story_id: None,
             comment_story_id: None,
+            current_story: None,
             comments_scroll: 0,
             comments_viewport_height: 0,
             pending_stories_request_id: 0,
+            article_story_short_id: None,
+            article_loading: false,
+            article_pending_url: None,
+            article_title: String::new(),
+            article_text: String::new(),
+            article_lines: Vec::new(),
+            article_lines_width: None,
+            article_scroll: 0,
+            article_viewport: 1,
+            article_active_search: None,
+            article_cache: HashMap::new(),
+            article_cache_order: VecDeque::new(),
             comments_cache: HashMap::new(),
             comments_cache_order: VecDeque::new(),
             wrapped_comments_width: None,
@@ -177,6 +241,7 @@ impl App {
             story_detail_title: String::new(),
             status: String::from("Loading..."),
             high_contrast: false,
+            theme: Theme::default(),
             nav_mode: NavMode::Paged,
             needs_initial_load: false,
             pending_refresh: false,
@@ -194,9 +259,369 @@ impl App {
         }
     }
 
+    /// The raw story collection backing the list view.
+    #[must_use]
+    pub fn active_stories(&self) -> &[Story] {
+        if self.bookmarks_view {
+            &self.bookmarks
+        } else {
+            &self.stories
+        }
+    }
+
+    /// Indices of the stories currently visible, honoring the unread filter.
+    /// Bookmarks are deliberately never filtered: saving a story is a signal
+    /// that it should stay reachable.
+    #[must_use]
+    pub fn visible_story_indices(&self) -> Vec<usize> {
+        let stories = self.active_stories();
+        if self.bookmarks_view || !self.hide_read {
+            (0..stories.len()).collect()
+        } else {
+            stories
+                .iter()
+                .enumerate()
+                .filter(|(_, story)| !self.is_story_read(story))
+                .map(|(index, _)| index)
+                .collect()
+        }
+    }
+
+    #[must_use]
+    pub fn visible_story_count(&self) -> usize {
+        let stories = self.active_stories();
+        if self.bookmarks_view || !self.hide_read {
+            stories.len()
+        } else {
+            stories
+                .iter()
+                .filter(|story| !self.is_story_read(story))
+                .count()
+        }
+    }
+
+    /// Maps the visible-list selection onto the active story collection.
+    fn selected_story_index(&self) -> Option<usize> {
+        let stories = self.active_stories();
+        if self.bookmarks_view || !self.hide_read {
+            return (self.selected < stories.len()).then_some(self.selected);
+        }
+        stories
+            .iter()
+            .enumerate()
+            .filter(|(_, story)| !self.is_story_read(story))
+            .map(|(index, _)| index)
+            .nth(self.selected)
+    }
+
     #[must_use]
     pub fn selected_story(&self) -> Option<&Story> {
-        self.stories.get(self.selected)
+        self.selected_story_index()
+            .and_then(|index| self.active_stories().get(index))
+    }
+
+    pub fn clamp_list_selection(&mut self) {
+        let count = self.visible_story_count();
+        self.selected = if count == 0 {
+            0
+        } else {
+            self.selected.min(count - 1)
+        };
+    }
+
+    pub fn toggle_hide_read(&mut self) -> bool {
+        self.hide_read = !self.hide_read;
+        self.clamp_list_selection();
+        self.needs_redraw = true;
+        self.hide_read
+    }
+
+    #[must_use]
+    pub fn is_story_read(&self, story: &Story) -> bool {
+        self.read_story_keys
+            .contains(&story_key(story.feed, &story.short_id))
+    }
+
+    pub fn mark_story_read(&mut self, feed: Feed, short_id: &str) {
+        let key = story_key(feed, short_id);
+        if !self.read_story_keys.insert(key.clone()) {
+            return;
+        }
+        self.read_order.push_back(key);
+        while self.read_order.len() > READ_HISTORY_CAPACITY {
+            if let Some(evicted) = self.read_order.pop_front() {
+                self.read_story_keys.remove(&evicted);
+            }
+        }
+        self.needs_redraw = true;
+    }
+
+    pub fn load_read_history(&mut self, keys: Vec<String>) {
+        for key in keys {
+            if self.read_story_keys.insert(key.clone()) {
+                self.read_order.push_back(key);
+            }
+        }
+        while self.read_order.len() > READ_HISTORY_CAPACITY {
+            if let Some(evicted) = self.read_order.pop_front() {
+                self.read_story_keys.remove(&evicted);
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn read_history(&self) -> Vec<String> {
+        self.read_order.iter().cloned().collect()
+    }
+
+    pub fn load_bookmarks(&mut self, bookmarks: Vec<Story>) {
+        self.bookmarks = bookmarks;
+    }
+
+    #[must_use]
+    pub fn is_bookmarked(&self, story: &Story) -> bool {
+        self.bookmarks.iter().any(|saved| same_story(saved, story))
+    }
+
+    /// Saves/unsaves the selected story. Returns `Some(true)` when the story
+    /// was added, `Some(false)` when it was removed, and `None` if nothing is
+    /// selected.
+    pub fn toggle_selected_bookmark(&mut self) -> Option<bool> {
+        let story = self.selected_story()?.clone();
+        if let Some(index) = self
+            .bookmarks
+            .iter()
+            .position(|saved| same_story(saved, &story))
+        {
+            self.bookmarks.remove(index);
+            if self.bookmarks_view {
+                self.clamp_list_selection();
+            }
+            self.needs_redraw = true;
+            Some(false)
+        } else {
+            self.bookmarks.push(story);
+            self.needs_redraw = true;
+            Some(true)
+        }
+    }
+
+    /// Enters/leaves the bookmarks view, remembering the feed selection.
+    pub fn toggle_bookmarks_view(&mut self) -> bool {
+        self.bookmarks_view = !self.bookmarks_view;
+        if self.bookmarks_view {
+            self.feed_selected = self.selected;
+            self.selected = 0;
+        } else {
+            let max = self.visible_story_count().saturating_sub(1);
+            self.selected = self.feed_selected.min(max);
+        }
+        self.needs_redraw = true;
+        self.bookmarks_view
+    }
+
+    /// Selection to persist: the feed selection is what matters when the user
+    /// quits while browsing bookmarks.
+    #[must_use]
+    pub fn feed_selection(&self) -> usize {
+        if self.bookmarks_view {
+            self.feed_selected
+        } else {
+            self.selected
+        }
+    }
+
+    // ---- Article view ----
+
+    /// Enters the article view for a story and resets its per-view state.
+    pub fn begin_article(&mut self, short_id: String, title: String) {
+        self.article_story_short_id = Some(short_id);
+        self.article_title = title;
+        self.article_loading = false;
+        self.article_pending_url = None;
+        self.article_text.clear();
+        self.article_lines.clear();
+        self.article_lines_width = None;
+        self.article_scroll = 0;
+        self.article_active_search = None;
+        self.search_input.clear();
+        self.flow = AppFlowState::Article;
+        self.needs_redraw = true;
+    }
+
+    /// Marks an external article fetch as in flight.
+    pub fn begin_article_fetch(&mut self, url: String) {
+        self.article_loading = true;
+        self.article_pending_url = Some(url);
+        self.status = String::from("Loading article...");
+        self.needs_redraw = true;
+    }
+
+    /// Applies fetched (or locally available) article text to the view.
+    pub fn load_article_text(&mut self, title: String, text: String) {
+        if !title.trim().is_empty() {
+            self.article_title = title;
+        }
+        self.article_text = text;
+        self.article_lines.clear();
+        self.article_lines_width = None;
+        self.article_scroll = 0;
+        self.clear_article_loading();
+        self.flow = AppFlowState::Article;
+        self.needs_redraw = true;
+    }
+
+    /// Records a failed article load; the view shows an error + recovery hint.
+    pub fn fail_article(&mut self, message: String) {
+        self.article_text.clear();
+        self.article_lines.clear();
+        self.article_lines_width = None;
+        self.article_scroll = 0;
+        self.clear_article_loading();
+        self.status = message;
+        self.needs_redraw = true;
+    }
+
+    pub fn clear_article_loading(&mut self) {
+        self.article_loading = false;
+        self.article_pending_url = None;
+    }
+
+    #[must_use]
+    pub fn cached_article(&self, short_id: &str) -> Option<ArticleText> {
+        self.article_cache.get(short_id).cloned()
+    }
+
+    pub fn cache_article(&mut self, short_id: String, article: ArticleText) {
+        if self.article_cache.contains_key(&short_id) {
+            self.article_cache_order.retain(|id| id != &short_id);
+        }
+        self.article_cache.insert(short_id.clone(), article);
+        self.article_cache_order.push_back(short_id);
+
+        while self.article_cache_order.len() > ARTICLE_CACHE_CAPACITY {
+            if let Some(evicted) = self.article_cache_order.pop_front() {
+                self.article_cache.remove(&evicted);
+            }
+        }
+    }
+
+    pub fn invalidate_article_cache(&mut self, short_id: &str) {
+        self.article_cache.remove(short_id);
+        self.article_cache_order.retain(|id| id != short_id);
+    }
+
+    /// Wraps the article text for the current viewport width (cached by
+    /// width, like comments).
+    pub fn ensure_article_lines(&mut self, width: usize) {
+        if self.article_lines_width == Some(width) {
+            return;
+        }
+        self.article_lines_width = Some(width);
+        self.article_lines = wrap_plain_text(&self.article_text, width);
+    }
+
+    #[must_use]
+    pub fn article_lines(&self) -> &[String] {
+        &self.article_lines
+    }
+
+    #[must_use]
+    pub fn article_lines_len(&self) -> usize {
+        self.article_lines.len()
+    }
+
+    #[must_use]
+    pub fn article_text_is_empty(&self) -> bool {
+        self.article_text.is_empty()
+    }
+
+    /// Keeps the scroll offset inside the article's text.
+    pub fn clamp_article_scroll(&mut self) {
+        let max_scroll = self
+            .article_lines
+            .len()
+            .saturating_sub(self.article_viewport.max(1));
+        self.article_scroll = self.article_scroll.min(max_scroll);
+    }
+
+    /// Scrolls the article by one viewport height per step.
+    pub fn article_page(&mut self, delta: i32) {
+        let step = self.article_viewport.max(1) as i32;
+        self.article_scroll = self
+            .article_scroll
+            .saturating_add_signed((delta * step) as isize);
+        self.clamp_article_scroll();
+        self.needs_redraw = true;
+    }
+
+    pub fn start_article_search(&mut self) {
+        if matches!(self.flow, AppFlowState::Article) {
+            self.flow = AppFlowState::SearchingArticle;
+            self.search_input = self.article_active_search.clone().unwrap_or_default();
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn apply_article_search(&mut self) {
+        let query = self.search_input.trim().to_lowercase();
+        self.article_active_search = if query.is_empty() { None } else { Some(query) };
+        self.flow = match self.flow {
+            AppFlowState::SearchingArticle => AppFlowState::Article,
+            AppFlowState::HelpSearchingArticle => AppFlowState::HelpArticle,
+            flow => flow,
+        };
+        if let Some(first) = self.article_matching_lines().first().copied() {
+            self.article_scroll = first;
+        }
+        self.needs_redraw = true;
+    }
+
+    pub fn clear_article_search(&mut self) {
+        self.flow = match self.flow {
+            AppFlowState::SearchingArticle => AppFlowState::Article,
+            AppFlowState::HelpSearchingArticle => AppFlowState::HelpArticle,
+            flow => flow,
+        };
+        self.search_input.clear();
+        self.needs_redraw = true;
+    }
+
+    #[must_use]
+    pub fn article_matching_lines(&self) -> Vec<usize> {
+        let Some(query) = self.article_active_search.as_ref() else {
+            return Vec::new();
+        };
+        self.article_lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.to_lowercase().contains(query.as_str()))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Moves the article scroll to the next matching line, wrapping around.
+    pub fn next_article_match(&mut self) -> bool {
+        let matches = self.article_matching_lines();
+        if matches.is_empty() {
+            return false;
+        }
+        self.article_scroll = matches
+            .iter()
+            .copied()
+            .find(|&index| index > self.article_scroll)
+            .unwrap_or(matches[0]);
+        self.needs_redraw = true;
+        true
+    }
+
+    pub fn set_current_story(&mut self, story: Story) {
+        self.current_story = Some(story);
+    }
+
+    #[must_use]
+    pub fn current_story(&self) -> Option<&Story> {
+        self.current_story.as_ref()
     }
 
     #[must_use]
@@ -227,6 +652,10 @@ impl App {
             | AppFlowState::SearchingComments
             | AppFlowState::HelpComments
             | AppFlowState::HelpSearchingComments => View::Comments,
+            AppFlowState::Article
+            | AppFlowState::SearchingArticle
+            | AppFlowState::HelpArticle
+            | AppFlowState::HelpSearchingArticle => View::Article,
             AppFlowState::Quitting => View::List,
         }
     }
@@ -238,6 +667,8 @@ impl App {
             AppFlowState::HelpList
                 | AppFlowState::HelpComments
                 | AppFlowState::HelpSearchingComments
+                | AppFlowState::HelpArticle
+                | AppFlowState::HelpSearchingArticle
         )
     }
 
@@ -245,7 +676,10 @@ impl App {
     pub fn is_search_mode(&self) -> bool {
         matches!(
             self.flow,
-            AppFlowState::SearchingComments | AppFlowState::HelpSearchingComments
+            AppFlowState::SearchingComments
+                | AppFlowState::HelpSearchingComments
+                | AppFlowState::SearchingArticle
+                | AppFlowState::HelpSearchingArticle
         )
     }
 
@@ -257,20 +691,24 @@ impl App {
     pub fn move_selection(&mut self, delta: i32) {
         match self.current_view() {
             View::List => {
-                if self.stories.is_empty() {
+                let len = self.visible_story_count();
+                if len == 0 {
                     return;
                 }
-                let len = self.stories.len() as i32;
                 let mut idx = self.selected as i32 + delta;
                 if idx < 0 {
                     idx = 0;
                 }
-                if idx >= len {
-                    idx = len - 1;
+                if idx >= len as i32 {
+                    idx = len as i32 - 1;
                 }
                 self.selected = idx as usize;
             }
             View::Comments => self.move_comment_selection(delta),
+            View::Article => {
+                self.article_scroll = self.article_scroll.saturating_add_signed(delta as isize);
+                self.clamp_article_scroll();
+            }
         }
         self.needs_redraw = true;
     }
@@ -374,6 +812,7 @@ impl App {
                 }
                 self.reconcile_comments_scroll();
             }
+            View::Article => self.article_scroll = 0,
         }
         self.needs_redraw = true;
     }
@@ -381,15 +820,17 @@ impl App {
     pub fn jump_bottom(&mut self) {
         match self.current_view() {
             View::List => {
-                if !self.stories.is_empty() {
-                    self.selected = self.stories.len() - 1;
-                }
+                self.selected = self.visible_story_count().saturating_sub(1);
             }
             View::Comments => {
                 if let Some(last) = self.filtered_comment_indices().last().copied() {
                     self.comment_selected = last;
                 }
                 self.reconcile_comments_scroll();
+            }
+            View::Article => {
+                self.article_scroll = usize::MAX;
+                self.clamp_article_scroll();
             }
         }
         self.needs_redraw = true;
@@ -433,10 +874,12 @@ impl App {
 
     #[must_use]
     pub fn needs_more_stories(&self) -> bool {
+        let visible = self.visible_story_count();
         self.nav_mode == NavMode::Infinite
-            && !self.stories.is_empty()
+            && !self.bookmarks_view
+            && visible > 0
             && !self.stories_loading
-            && self.selected + INFINITE_SCROLL_LOOKAHEAD >= self.stories.len()
+            && self.selected + INFINITE_SCROLL_LOOKAHEAD >= visible
     }
 
     /// Auto-preload: should we immediately chain-load the next page?
@@ -446,6 +889,7 @@ impl App {
     #[must_use]
     pub fn should_preload_next_page(&self, prefetch_max_pages: u32) -> bool {
         self.nav_mode == NavMode::Infinite
+            && !self.bookmarks_view
             && !self.stories.is_empty()
             && !self.stories_loading
             && self.page < prefetch_max_pages
@@ -485,7 +929,9 @@ impl App {
         if let Some(state) = self.feed_states.remove(&next) {
             self.stories = state.stories;
             self.page = state.page;
-            self.selected = state.selected.min(self.stories.len().saturating_sub(1));
+            self.selected = state
+                .selected
+                .min(self.visible_story_count().saturating_sub(1));
         } else {
             self.stories = Vec::new();
             self.page = 1;
@@ -879,9 +1325,13 @@ impl App {
             AppFlowState::List => AppFlowState::HelpList,
             AppFlowState::Comments => AppFlowState::HelpComments,
             AppFlowState::SearchingComments => AppFlowState::HelpSearchingComments,
+            AppFlowState::Article => AppFlowState::HelpArticle,
+            AppFlowState::SearchingArticle => AppFlowState::HelpSearchingArticle,
             AppFlowState::HelpList => AppFlowState::List,
             AppFlowState::HelpComments => AppFlowState::Comments,
             AppFlowState::HelpSearchingComments => AppFlowState::SearchingComments,
+            AppFlowState::HelpArticle => AppFlowState::Article,
+            AppFlowState::HelpSearchingArticle => AppFlowState::SearchingArticle,
             AppFlowState::Quitting => AppFlowState::Quitting,
         };
         self.needs_redraw = true;
@@ -889,9 +1339,13 @@ impl App {
 
     pub fn return_to_list(&mut self) {
         self.flow = AppFlowState::List;
-        // Cancel any in-flight comments load so late results are dropped
-        // instead of yanking the user back into the comments view.
+        // The read filter can shrink the visible list while a story is open,
+        // so clamp the selection before rendering it again.
+        self.clamp_list_selection();
+        // Cancel any in-flight comments/article load so late results are
+        // dropped instead of yanking the user back into that view.
         self.clear_comments_loading();
+        self.clear_article_loading();
         self.needs_redraw = true;
     }
 
@@ -910,10 +1364,13 @@ impl App {
         match self.flow {
             AppFlowState::List => UiMode::List,
             AppFlowState::Comments => UiMode::Comments,
-            AppFlowState::SearchingComments => UiMode::Search,
+            AppFlowState::Article => UiMode::Article,
+            AppFlowState::SearchingComments | AppFlowState::SearchingArticle => UiMode::Search,
             AppFlowState::HelpList
             | AppFlowState::HelpComments
-            | AppFlowState::HelpSearchingComments => UiMode::Help,
+            | AppFlowState::HelpSearchingComments
+            | AppFlowState::HelpArticle
+            | AppFlowState::HelpSearchingArticle => UiMode::Help,
             AppFlowState::Quitting => UiMode::List,
         }
     }
@@ -923,6 +1380,7 @@ impl App {
         match self.mode() {
             UiMode::List => "LIST",
             UiMode::Comments => "COMMENTS",
+            UiMode::Article => "ARTICLE",
             UiMode::Search => "SEARCH",
             UiMode::Help => "HELP",
         }
@@ -935,11 +1393,14 @@ impl App {
         } else {
             "DEFAULT"
         };
+        let unread_filter = if self.hide_read { " | UNREAD" } else { "" };
         format!(
-            " MODE {} | {} | CONTRAST {} ",
+            " MODE {} | {} | THEME {} | CONTRAST {}{} ",
             self.mode_label(),
             self.nav_mode.as_str().to_uppercase(),
-            contrast_mode
+            self.theme.as_str().to_uppercase(),
+            contrast_mode,
+            unread_filter
         )
     }
 
@@ -1025,6 +1486,50 @@ fn comment_matches_query(comment: &Comment, query: &str) -> bool {
         || comment.commenting_user.to_lowercase().contains(query)
 }
 
+fn story_key(feed: Feed, short_id: &str) -> String {
+    // Key by provider, not feed: the same story legitimately appears in both
+    // Lobsters Hottest/Newest (and HN Top/New), and reading or saving it in
+    // one list must carry over to the other.
+    let source = match feed.source() {
+        Some(Source::Lobsters) => "lobsters",
+        Some(Source::HackerNews) => "hn",
+        None => "all",
+    };
+    format!("{source}:{short_id}")
+}
+
+fn same_story(a: &Story, b: &Story) -> bool {
+    a.feed.source() == b.feed.source() && a.short_id == b.short_id
+}
+
+/// Wraps arbitrary plain text to a fixed width, hard-wrapping long words so
+/// nothing can overflow the terminal frame. Paragraph breaks on empty lines
+/// are preserved.
+#[must_use]
+pub fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
+    let wrap_options = textwrap::Options::new(width.max(1))
+        .break_words(true)
+        .word_splitter(textwrap::WordSplitter::NoHyphenation);
+    let mut lines = Vec::new();
+    for paragraph in text.replace('\r', "").lines() {
+        let normalized = paragraph.replace('\t', "    ");
+        let trimmed = normalized.trim_end();
+        if trimmed.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        lines.extend(
+            textwrap::wrap(trimmed, &wrap_options)
+                .into_iter()
+                .map(|cow| cow.into_owned()),
+        );
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
 fn wrap_comment_text(
     body: &str,
     is_deleted: bool,
@@ -1062,8 +1567,23 @@ fn wrap_comment_text(
 
 #[cfg(test)]
 mod tests {
-    use super::{App, UiMode, View};
-    use crate::api::{Comment, Feed, StoryDetail};
+    use super::{App, NavMode, UiMode, View};
+    use crate::api::{Comment, Feed, Story, StoryDetail};
+
+    fn story(short_id: &str, feed: Feed, title: &str) -> Story {
+        Story {
+            short_id: short_id.to_string(),
+            title: title.to_string(),
+            url: format!("https://example.com/{short_id}"),
+            score: 1,
+            comment_count: 2,
+            tags: Vec::new(),
+            submitter_user: "alice".to_string(),
+            comments_url: format!("https://example.com/{short_id}/comments"),
+            description_plain: String::new(),
+            feed,
+        }
+    }
 
     #[test]
     fn page_navigation_stays_one_based() {
@@ -1167,7 +1687,7 @@ mod tests {
         assert_eq!(app.mode_label(), "HELP");
         assert_eq!(
             app.mode_banner_text(),
-            " MODE HELP | PAGED | CONTRAST DEFAULT "
+            " MODE HELP | PAGED | THEME DARK | CONTRAST DEFAULT "
         );
     }
 
@@ -1346,5 +1866,218 @@ mod tests {
         );
 
         assert_eq!(app.comment_selected, 1);
+    }
+
+    #[test]
+    fn read_tracking_is_scoped_by_source_and_drives_the_unread_filter() {
+        let mut app = App::new();
+        app.stories = vec![
+            story("1", Feed::Hottest, "first"),
+            story("2", Feed::Hottest, "second"),
+            story("3", Feed::Hottest, "third"),
+        ];
+        let mut newest = story("1", Feed::Newest, "first");
+        newest.feed = Feed::Newest;
+
+        app.mark_story_read(Feed::Hottest, "1");
+        assert!(app.is_story_read(&app.stories[0]));
+        assert!(
+            app.is_story_read(&newest),
+            "read state must carry across Lobsters feeds"
+        );
+        assert!(!app.is_story_read(&story("1", Feed::HnTop, "hn same id")));
+
+        app.toggle_hide_read();
+        assert_eq!(app.visible_story_count(), 2);
+        assert_eq!(app.visible_story_indices(), vec![1, 2]);
+        assert_eq!(app.selected_story().map(|s| s.short_id.as_str()), Some("2"));
+
+        app.move_selection(1);
+        assert_eq!(app.selected_story().map(|s| s.short_id.as_str()), Some("3"));
+        app.move_selection(1);
+        assert_eq!(app.selected_story().map(|s| s.short_id.as_str()), Some("3"));
+
+        app.toggle_hide_read();
+        assert_eq!(app.visible_story_count(), 3);
+    }
+
+    #[test]
+    fn read_history_round_trips_and_keeps_order() {
+        let mut app = App::new();
+        app.mark_story_read(Feed::Hottest, "a");
+        app.mark_story_read(Feed::HnTop, "b");
+        app.mark_story_read(Feed::Hottest, "a");
+
+        assert_eq!(app.read_history(), vec!["lobsters:a", "hn:b"]);
+
+        let mut restored = App::new();
+        restored.load_read_history(app.read_history());
+        assert!(restored.read_story_keys.contains("lobsters:a"));
+        assert!(restored.read_story_keys.contains("hn:b"));
+    }
+
+    #[test]
+    fn unread_filter_does_not_disable_infinite_preload_forever() {
+        let mut app = App::new();
+        app.nav_mode = NavMode::Infinite;
+        app.stories = vec![story("1", Feed::Hottest, "read")];
+        app.mark_story_read(Feed::Hottest, "1");
+        app.hide_read = true;
+        assert!(
+            !app.needs_more_stories(),
+            "an empty visible list must not trigger endless loads"
+        );
+    }
+
+    #[test]
+    fn bookmark_toggle_and_view_restore_feed_selection() {
+        let mut app = App::new();
+        app.stories = vec![
+            story("a", Feed::Hottest, "a"),
+            story("b", Feed::Hottest, "b"),
+        ];
+        app.selected = 1;
+
+        assert_eq!(app.toggle_selected_bookmark(), Some(true));
+        assert!(app.is_bookmarked(&app.stories[1]));
+
+        assert!(app.toggle_bookmarks_view());
+        assert_eq!(app.active_stories().len(), 1);
+        assert_eq!(app.selected_story().map(|s| s.short_id.as_str()), Some("b"));
+        assert_eq!(app.visible_story_count(), 1);
+        assert!(!app.should_preload_next_page(20));
+
+        assert_eq!(app.toggle_selected_bookmark(), Some(false));
+        assert!(app.bookmarks.is_empty());
+        assert!(!app.toggle_bookmarks_view());
+        assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn bookmarks_follow_story_identity_across_feeds() {
+        let mut app = App::new();
+        app.stories = vec![story("a", Feed::Hottest, "a")];
+        assert_eq!(app.toggle_selected_bookmark(), Some(true));
+
+        let mut newest = story("a", Feed::Newest, "a");
+        newest.feed = Feed::Newest;
+        assert!(
+            app.is_bookmarked(&newest),
+            "a bookmark saved from Hottest must match Newest"
+        );
+        app.stories = vec![newest];
+        assert_eq!(app.toggle_selected_bookmark(), Some(false));
+        assert!(app.bookmarks.is_empty());
+    }
+
+    #[test]
+    fn unread_filter_does_not_hide_bookmarks() {
+        let mut app = App::new();
+        app.stories = vec![story("a", Feed::Hottest, "a")];
+        assert_eq!(app.toggle_selected_bookmark(), Some(true));
+        app.mark_story_read(Feed::Hottest, "a");
+        app.hide_read = true;
+        app.toggle_bookmarks_view();
+        assert_eq!(app.visible_story_count(), 1);
+        assert!(app.selected_story().is_some());
+    }
+
+    #[test]
+    fn wrap_plain_text_hard_wraps_long_words_and_keeps_paragraphs() {
+        let lines = super::wrap_plain_text("aaaa bbbb cccc", 8);
+        assert_eq!(lines, vec!["aaaa", "bbbb", "cccc"]);
+
+        let paragraphs = super::wrap_plain_text("one\n\ntwo two", 40);
+        assert_eq!(paragraphs, vec!["one", "", "two two"]);
+    }
+
+    #[test]
+    fn article_view_loads_wraps_and_clamps_scrolling() {
+        let mut app = App::new();
+        app.begin_article("s1".to_string(), "Story title".to_string());
+        assert_eq!(app.current_view(), View::Article);
+        assert_eq!(app.mode_label(), "ARTICLE");
+
+        app.load_article_text(
+            "Article title".to_string(),
+            "one two three four five six seven eight nine ten".to_string(),
+        );
+        assert!(!app.article_loading);
+        assert_eq!(app.article_title, "Article title");
+
+        app.ensure_article_lines(10);
+        let lines = app.article_lines().to_vec();
+        assert!(lines.len() > 1, "article text must be wrapped");
+        assert!(lines.iter().all(|line| line.chars().count() <= 10));
+
+        app.article_viewport = 3;
+        app.jump_bottom();
+        assert_eq!(
+            app.article_scroll,
+            lines.len() - 3,
+            "scroll must clamp to the last viewport"
+        );
+        app.move_selection(1);
+        assert_eq!(app.article_scroll, lines.len() - 3);
+        app.move_selection(-100);
+        assert_eq!(app.article_scroll, 0);
+    }
+
+    #[test]
+    fn article_search_finds_lines_and_wraps_around() {
+        let mut app = App::new();
+        app.begin_article("s1".to_string(), "title".to_string());
+        app.load_article_text(
+            "title".to_string(),
+            "alpha alpha\n\nbeta\n\ngamma\n\nbeta again".to_string(),
+        );
+        app.ensure_article_lines(40);
+
+        app.start_article_search();
+        app.search_input = "beta".to_string();
+        app.apply_article_search();
+        assert_eq!(app.article_active_search.as_deref(), Some("beta"));
+        assert_eq!(app.article_matching_lines(), vec![2, 6]);
+        assert_eq!(app.article_scroll, 2, "first match becomes visible");
+
+        assert!(app.next_article_match());
+        assert_eq!(app.article_scroll, 6);
+        assert!(app.next_article_match(), "wraps around to the first match");
+        assert_eq!(app.article_scroll, 2);
+
+        app.clear_article_search();
+        assert!(!app.is_search_mode());
+        assert_eq!(app.article_active_search.as_deref(), Some("beta"));
+    }
+
+    #[test]
+    fn article_cache_stores_and_evicts() {
+        let mut app = App::new();
+        for i in 0..10 {
+            app.cache_article(
+                format!("s{i}"),
+                crate::api::ArticleText {
+                    title: format!("t{i}"),
+                    text: format!("body {i}"),
+                },
+            );
+        }
+        assert!(app.cached_article("s0").is_none());
+        assert!(app.cached_article("s1").is_none());
+        assert!(app.cached_article("s2").is_some());
+        assert!(app.cached_article("s9").is_some());
+    }
+
+    #[test]
+    fn returning_to_list_drops_pending_article_load() {
+        let mut app = App::new();
+        app.begin_article("s1".to_string(), "title".to_string());
+        app.begin_article_fetch("https://example.com/a".to_string());
+        assert!(app.article_loading);
+
+        app.return_to_list();
+        assert_eq!(app.current_view(), View::List);
+        assert!(!app.article_loading);
+        assert!(app.article_pending_url.is_none());
     }
 }

@@ -8,57 +8,68 @@ Functional local prototype with responsive comments browsing, explicit flow-stat
 
 ## Current functionality
 
-- **Story list**: feed/source variants (Lobsters Hottest/Newest + HN Top/New), story metadata, selection, refresh, feed switch, page navigation (`[`/`]`, `PageUp`/`PageDown`).
-- **Comments view**: threaded rendering with capped indentation, selected-row highlighting, scrollbar, comment permalink open (`c`), collapse/expand toggle (`z`), in-thread search (`/` + Enter), next search hit (`n`), and jump to next high-score comment (`H`).
+- **Story list**: feed/source variants (Lobsters Hottest/Newest, HN Top/New, and a unified **All** feed that interleaves both providers by rank), story metadata, selection, refresh, feed switch (`Tab` or numbered tabs `1`-`5`), paged / infinite navigation (`m`), page navigation (`[`/`]`, `PageUp`/`PageDown`), and per-feed state so switching back is instant.
+- **Article reader**: `a` opens the selected story's linked article as readable terminal text. External pages are fetched in a background thread and reduced to their readable body with dom_smoothie (readability); Ask HN / Lobsters text posts render their story text locally. Cached per story, with in-article search (`/`, `n`), page scrolling, reload, and browser-open fallback.
+- **Read tracking**: opening a story's comments, article, or link/thread in a browser marks it read (persisted `✓` marker + muted title); `u` toggles an unread-only filter that hides read stories from feeds.
+- **Bookmarks**: `s` saves/unsaves the selected story and `B` toggles a saved-stories view that is browsable without a network request; bookmarks persist in `state.json`.
+- **Comments view**: threaded rendering with capped indentation, selected-row highlighting, scrollbar, comment permalink open (`c`), collapse/expand toggle (`z`), in-thread search (`/` + Enter), next search hit (`n`), and jump to next high-score comment (`H`). Comments/article requests are pinned to the story that was opened, so filtering or selection changes cannot retarget them.
 - **Browser actions**: story link (`o`), story comments (`b`), selected comment permalink (`c`) with explicit status/error feedback.
+- **Themes**: built-in `dark`, `light`, and `ansi` (16-color) palettes selectable via config or `PINCER_THEME`; high contrast remains a separate override.
 - **Performance improvements**:
-  - comments load in a background thread (UI stays responsive),
+  - comments/article load in background threads (UI stays responsive),
   - progressive HN comment loading (first chunk, then full thread),
-  - bounded in-memory story-detail/comments cache for fast reopen,
-  - background story-page prefetch + cache warmup across feeds for faster source switches,
+  - bounded in-memory story-detail/comments/article caches for fast reopen,
+  - background story-page prefetch + cache warmup across feeds, with TTL serve-while-revalidate and an on-disk cache,
+  - the mixed feed is excluded from background prefetch to avoid duplicate provider requests,
   - shared `reqwest` client reuse,
-  - cached wrapped comment lines by width to avoid per-frame rewrap work.
+  - cached wrapped comment/article lines by width.
 - **UI behavior**:
   - in-app help overlay (`?`) with active keybindings,
   - profiling mode (`p`) showing frame/load telemetry in status,
   - status/help line adapts for search mode input,
-  - source visibility chip in the top banner (Lobsters vs HN).
+  - source visibility chips in the top banner (Lobsters, HN, All, or Saved view), with text tokens so source never relies on color.
 - **Flow model**:
-  - explicit app flow state machine separates list browsing, comments browsing, in-comments search, help overlay, and quitting,
+  - explicit app flow state machine separates list browsing, comments browsing, article reading, in-view search, help overlay, and quitting,
   - loading/error/browser actions remain effects/status updates instead of separate long-lived modes.
 - **Accessibility**:
-  - explicit mode visibility in the status area (`SEARCH: ...` prompt while entering comment search),
+  - explicit mode visibility in the status area (`SEARCH: ...` prompt while entering comment/article search),
   - help visibility indicator via dedicated keybindings overlay (`?`) with in-context controls,
   - non-color selected-row cue in comments (`▶` marker) in addition to highlight styling,
-  - non-color source indicators (`[L]` / `[H]` in banner and `SRC:*` token in status),
+  - non-color read (`✓`) and bookmark (`★`) cues in the story list,
+  - non-color source indicators (`[L]` / `[H]` / `[A]` in banner and `SRC:*` token in status),
   - keymap discoverability cues shown in help text for alternate paths (for example `j/k` and paging keys like `pgup/pgdn`, `[`/`]`).
 - **Persistence**:
-  - selection is persisted to `~/.config/pincer-cli/state.json`,
+  - selection, recent stories, read history (bounded), and bookmarks are persisted to `~/.config/pincer-cli/state.json`,
   - startup defaults are configurable, including optional feed/page restore from persisted state.
 - **Reliability**:
   - network timeouts and simple retry policy are applied for API requests.
 - **Configurability**:
-  - keymap/startup/performance/network/UI options are supported via `~/.config/pincer-cli/config.json`,
+  - keymap/startup/performance/network/UI (including theme) options are supported via `~/.config/pincer-cli/config.json`,
   - environment variables override config file values.
 
 ## Controls
 
-- **Global/list**: `j/k`, arrows, `g/G`, `tab`, `r`, `enter`, `o`, `b`, `[`/`]`, `PageUp`/`PageDown`, `?`, `p`, `q`
+- **Global/list**: `j/k`, arrows, `g/G`, `tab` / `1`-`5` (feeds), `m` (nav mode), `r`, `enter`, `a` (article reader), `s` (bookmark), `B` (bookmarks view), `u` (unread filter), `o`, `b`, `[`/`]`, `PageUp`/`PageDown`, `?`, `p`, `q`
+- **Article**: `j/k`, arrows, `g/G`, `Space`/`PageUp`/`PageDown`, `/`, `n`, `o`, `r`, `Esc`, `?`, `p`, `q`
 - **Comments**: `j/k`, arrows, `g/G`, `/`, `n`, `H`, `z`, `o`, `b`, `c`, `Esc`, `?`, `p`, `q`
 
 ### Accessibility usage notes
 
-- Press `/` in comments to enter search mode; the status/help area switches to `SEARCH: ...` with Enter/Esc guidance.
+- Press `/` in comments or the article view to enter search mode; the status/help area switches to `SEARCH: ...` with Enter/Esc guidance.
 - Press `?` to open the keybindings overlay at any time, then `?` or `Esc` to close it.
 - In comments, the selected entry uses a visible `▶` marker so selection remains clear even without color differentiation.
+- In the story list, read stories show `✓` and bookmarks show `★`, both alongside the usual styling.
+- Press `u` to hide read stories; the banner and status line show an `UNREAD` badge while the filter is active.
 
 ## Architecture
 
-- `src/main.rs`: terminal loop, input handling, flow transitions, comments loader thread/channel, persistence load/save hooks.
-- `src/app.rs`: app flow state machine, comments/wrap caches, search/collapse/profiling state, selection/navigation helpers.
-- `src/api.rs`: provider adapters + HTTP fetch, shared `OnceLock` client, timeout/retry logic, permalink builder, and HN comment-tree flattening.
-- `src/state.rs`: persisted local state load/save.
-- `src/ui.rs`: ratatui rendering for list/comments/status + help overlay.
+- `src/main.rs`: terminal loop, input handling, flow transitions, background loaders (stories/comments/article), persistence load/save hooks.
+- `src/app.rs`: app flow state machine, comments/wrap caches, article state, search/collapse/profiling state, read tracking + unread filter, bookmarks view, selection/navigation helpers.
+- `src/api.rs`: provider adapters + HTTP fetch, mixed-feed interleaving, article readability extraction, shared client, timeout/retry logic, permalink builder, and HN comment-tree flattening.
+- `src/cache.rs`: TTL story caches plus on-disk story/comments cache.
+- `src/settings.rs`: config + environment resolution.
+- `src/state.rs`: persisted local state load/save (selection, recent stories, read history, bookmarks).
+- `src/ui.rs`: ratatui rendering for list/comments/article/status + help overlay, theme palettes (dark/light/ansi).
 - `tests/*.rs`: render-oriented regression tests via `ratatui::TestBackend`.
 
 ## Test/quality status
@@ -79,10 +90,10 @@ Functional local prototype with responsive comments browsing, explicit flow-stat
 
 ## Open items
 
-- Create/push GitHub remote and verify workflows on hosted CI.
+- Verify CI/release workflows on hosted CI after pushing the port.
 - Expand release artifacts beyond Linux x86_64 if multi-platform distribution is required.
 - Configure GitHub environment protection rules for `release` and protected tag policies in repository settings.
 
 ## Dependencies
 
-`ratatui 0.30`, `crossterm 0.28`, `reqwest 0.12` (blocking, rustls-tls, json), `serde`/`serde_json`, `open 5`, `anyhow`, and `textwrap 0.16`.
+`ratatui 0.30`, `crossterm 0.28`, `reqwest 0.12` (blocking, rustls-tls, json), `serde`/`serde_json`, `open 5`, `anyhow`, `textwrap 0.16`, and `dom_smoothie 0.20` (article readability extraction). Dev: `proptest 1`.

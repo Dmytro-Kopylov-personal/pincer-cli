@@ -28,6 +28,8 @@ fn make_story(id: u32, title: &str) -> Story {
         tags: vec!["tag".into()],
         submitter_user: format!("user{id}"),
         comments_url: format!("https://example.com/comments/{id}"),
+        description_plain: String::new(),
+        feed: Feed::Hottest,
     }
 }
 

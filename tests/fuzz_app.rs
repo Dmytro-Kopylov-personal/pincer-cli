@@ -1,4 +1,4 @@
-use pincer_cli::api::Story;
+use pincer_cli::api::{Feed, Story};
 use pincer_cli::app::{App, NavMode};
 use proptest::prelude::*;
 
@@ -17,6 +17,8 @@ fn stub_story(short_id: &str, title: &str) -> Story {
         tags: Vec::new(),
         submitter_user: String::new(),
         comments_url: String::new(),
+        description_plain: String::new(),
+        feed: Feed::Hottest,
     }
 }
 

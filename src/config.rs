@@ -1,8 +1,9 @@
 use crate::keymap::KeymapPreset;
 use anyhow::Context;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::str::FromStr;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct PersistedConfig {
@@ -40,6 +41,45 @@ pub struct NetworkConfig {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct UiConfig {
     pub high_contrast: Option<bool>,
+    pub theme: Option<Theme>,
+}
+
+/// Color scheme for the terminal UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum Theme {
+    /// Default scheme for dark terminals.
+    #[default]
+    Dark,
+    /// Dark-on-light scheme for light terminals.
+    Light,
+    /// Restricts the UI to the 16 ANSI terminal colors (no truecolor RGB).
+    Ansi,
+}
+
+impl Theme {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::Ansi => "ansi",
+        }
+    }
+}
+
+impl FromStr for Theme {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "dark" | "default" => Ok(Self::Dark),
+            "light" => Ok(Self::Light),
+            "ansi" | "ansi16" | "ansi-16" | "16" => Ok(Self::Ansi),
+            _ => Err(format!(
+                "unknown theme '{s}' (expected 'dark', 'light', or 'ansi')"
+            )),
+        }
+    }
 }
 
 pub fn load_config() -> anyhow::Result<Option<PersistedConfig>> {
@@ -61,7 +101,25 @@ fn config_file_path() -> anyhow::Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::PersistedConfig;
+    use super::{PersistedConfig, Theme, UiConfig};
+
+    #[test]
+    fn theme_parses_common_names() {
+        assert_eq!("dark".parse::<Theme>().ok(), Some(Theme::Dark));
+        assert_eq!("light".parse::<Theme>().ok(), Some(Theme::Light));
+        assert_eq!("ANSI16".parse::<Theme>().ok(), Some(Theme::Ansi));
+        assert!("solarized".parse::<Theme>().is_err());
+    }
+
+    #[test]
+    fn ui_config_theme_is_optional_for_backward_compatibility() {
+        let config: UiConfig = serde_json::from_str(r#"{"high_contrast": true}"#).unwrap();
+        assert_eq!(config.theme, None);
+        assert_eq!(config.high_contrast, Some(true));
+
+        let config: UiConfig = serde_json::from_str(r#"{"theme": "light"}"#).unwrap();
+        assert_eq!(config.theme, Some(Theme::Light));
+    }
 
     #[test]
     fn persisted_config_deserializes_nested_sections() {

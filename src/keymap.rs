@@ -38,6 +38,7 @@ impl FromStr for KeymapPreset {
 pub enum KeyContext {
     List,
     Comments,
+    Article,
     Search,
 }
 
@@ -56,7 +57,13 @@ pub enum KeyAction {
     NextPage,
     PrevPage,
     CycleFeed,
+    /// Jump directly to a numbered feed tab; index into `api::TAB_FEEDS`.
+    SelectFeed(u8),
+    ToggleHideRead,
+    ToggleBookmark,
+    ToggleBookmarksView,
     OpenComments,
+    OpenArticle,
     OpenStoryLink,
     OpenCommentsThread,
     OpenCommentPermalink,
@@ -105,6 +112,18 @@ impl Keymap {
 
     fn vim_action(context: KeyContext, code: KeyCode) -> Option<KeyAction> {
         match context {
+            KeyContext::Article => match code {
+                KeyCode::Char('j') | KeyCode::Down => Some(KeyAction::MoveDown),
+                KeyCode::Char('k') | KeyCode::Up => Some(KeyAction::MoveUp),
+                KeyCode::Char('g') | KeyCode::Home => Some(KeyAction::JumpTop),
+                KeyCode::Char('G') | KeyCode::End => Some(KeyAction::JumpBottom),
+                KeyCode::Char('r') | KeyCode::F(5) => Some(KeyAction::Refresh),
+                KeyCode::PageDown | KeyCode::Char(' ') => Some(KeyAction::NextPage),
+                KeyCode::PageUp => Some(KeyAction::PrevPage),
+                KeyCode::Char('/') | KeyCode::F(3) => Some(KeyAction::StartSearch),
+                KeyCode::Char('n') | KeyCode::F(4) => Some(KeyAction::NextMatch),
+                _ => None,
+            },
             KeyContext::Search => match code {
                 KeyCode::Esc => Some(KeyAction::SearchCancel),
                 KeyCode::Enter => Some(KeyAction::SearchApply),
@@ -120,7 +139,16 @@ impl Keymap {
                 KeyCode::Char(']') | KeyCode::PageDown => Some(KeyAction::NextPage),
                 KeyCode::Char('[') | KeyCode::PageUp => Some(KeyAction::PrevPage),
                 KeyCode::Tab => Some(KeyAction::CycleFeed),
+                KeyCode::Char('1') => Some(KeyAction::SelectFeed(0)),
+                KeyCode::Char('2') => Some(KeyAction::SelectFeed(1)),
+                KeyCode::Char('3') => Some(KeyAction::SelectFeed(2)),
+                KeyCode::Char('4') => Some(KeyAction::SelectFeed(3)),
+                KeyCode::Char('5') => Some(KeyAction::SelectFeed(4)),
+                KeyCode::Char('u') => Some(KeyAction::ToggleHideRead),
+                KeyCode::Char('s') => Some(KeyAction::ToggleBookmark),
+                KeyCode::Char('B') => Some(KeyAction::ToggleBookmarksView),
                 KeyCode::Enter => Some(KeyAction::OpenComments),
+                KeyCode::Char('a') => Some(KeyAction::OpenArticle),
                 _ => None,
             },
             KeyContext::Comments => match code {
@@ -143,6 +171,18 @@ impl Keymap {
 
     fn plain_action(context: KeyContext, code: KeyCode) -> Option<KeyAction> {
         match context {
+            KeyContext::Article => match code {
+                KeyCode::Down => Some(KeyAction::MoveDown),
+                KeyCode::Up => Some(KeyAction::MoveUp),
+                KeyCode::Home => Some(KeyAction::JumpTop),
+                KeyCode::End => Some(KeyAction::JumpBottom),
+                KeyCode::Char('r') | KeyCode::F(5) => Some(KeyAction::Refresh),
+                KeyCode::PageDown | KeyCode::Char(' ') => Some(KeyAction::NextPage),
+                KeyCode::PageUp => Some(KeyAction::PrevPage),
+                KeyCode::Char('/') | KeyCode::F(3) => Some(KeyAction::StartSearch),
+                KeyCode::Char('n') | KeyCode::F(4) => Some(KeyAction::NextMatch),
+                _ => None,
+            },
             KeyContext::Search => match code {
                 KeyCode::Esc => Some(KeyAction::SearchCancel),
                 KeyCode::Enter => Some(KeyAction::SearchApply),
@@ -158,7 +198,16 @@ impl Keymap {
                 KeyCode::PageDown => Some(KeyAction::NextPage),
                 KeyCode::PageUp => Some(KeyAction::PrevPage),
                 KeyCode::Tab => Some(KeyAction::CycleFeed),
+                KeyCode::Char('1') => Some(KeyAction::SelectFeed(0)),
+                KeyCode::Char('2') => Some(KeyAction::SelectFeed(1)),
+                KeyCode::Char('3') => Some(KeyAction::SelectFeed(2)),
+                KeyCode::Char('4') => Some(KeyAction::SelectFeed(3)),
+                KeyCode::Char('5') => Some(KeyAction::SelectFeed(4)),
+                KeyCode::Char('u') => Some(KeyAction::ToggleHideRead),
+                KeyCode::Char('s') => Some(KeyAction::ToggleBookmark),
+                KeyCode::Char('B') => Some(KeyAction::ToggleBookmarksView),
                 KeyCode::Enter => Some(KeyAction::OpenComments),
+                KeyCode::Char('a') => Some(KeyAction::OpenArticle),
                 _ => None,
             },
             KeyContext::Comments => match code {
@@ -251,6 +300,88 @@ mod tests {
         assert_eq!(
             plain.action_for(KeyContext::Comments, KeyCode::Char(']')),
             None
+        );
+    }
+
+    #[test]
+    fn list_digits_select_numbered_feed_tabs_in_both_presets() {
+        for preset in [KeymapPreset::Vim, KeymapPreset::Plain] {
+            let map = Keymap::new(preset);
+            for (digit, index) in [('1', 0), ('2', 1), ('3', 2), ('4', 3), ('5', 4)] {
+                assert_eq!(
+                    map.action_for(KeyContext::List, KeyCode::Char(digit)),
+                    Some(KeyAction::SelectFeed(index)),
+                    "digit {digit} should select feed tab {index} for {preset:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn list_read_and_bookmark_keys_are_bound_in_both_presets() {
+        for preset in [KeymapPreset::Vim, KeymapPreset::Plain] {
+            let map = Keymap::new(preset);
+            assert_eq!(
+                map.action_for(KeyContext::List, KeyCode::Char('u')),
+                Some(KeyAction::ToggleHideRead)
+            );
+            assert_eq!(
+                map.action_for(KeyContext::List, KeyCode::Char('s')),
+                Some(KeyAction::ToggleBookmark)
+            );
+            assert_eq!(
+                map.action_for(KeyContext::List, KeyCode::Char('B')),
+                Some(KeyAction::ToggleBookmarksView)
+            );
+        }
+    }
+
+    #[test]
+    fn feed_tab_digits_do_not_hijack_comments_or_search_input() {
+        let map = Keymap::new(KeymapPreset::Vim);
+        assert_eq!(
+            map.action_for(KeyContext::Comments, KeyCode::Char('1')),
+            None
+        );
+        assert_eq!(map.action_for(KeyContext::Search, KeyCode::Char('1')), None);
+    }
+
+    #[test]
+    fn list_context_opens_article_view_in_both_presets() {
+        for preset in [KeymapPreset::Vim, KeymapPreset::Plain] {
+            assert_eq!(
+                Keymap::new(preset).action_for(KeyContext::List, KeyCode::Char('a')),
+                Some(KeyAction::OpenArticle)
+            );
+        }
+    }
+
+    #[test]
+    fn article_context_supports_scroll_search_and_paging() {
+        let map = Keymap::new(KeymapPreset::Vim);
+        assert_eq!(
+            map.action_for(KeyContext::Article, KeyCode::Char('j')),
+            Some(KeyAction::MoveDown)
+        );
+        assert_eq!(
+            map.action_for(KeyContext::Article, KeyCode::Char('/')),
+            Some(KeyAction::StartSearch)
+        );
+        assert_eq!(
+            map.action_for(KeyContext::Article, KeyCode::Char('n')),
+            Some(KeyAction::NextMatch)
+        );
+        assert_eq!(
+            map.action_for(KeyContext::Article, KeyCode::PageDown),
+            Some(KeyAction::NextPage)
+        );
+        assert_eq!(
+            map.action_for(KeyContext::Article, KeyCode::Char(' ')),
+            Some(KeyAction::NextPage)
+        );
+        assert_eq!(
+            map.action_for(KeyContext::Article, KeyCode::Char('r')),
+            Some(KeyAction::Refresh)
         );
     }
 }
