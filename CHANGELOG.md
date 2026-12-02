@@ -13,6 +13,7 @@ All notable changes to this project are documented in this file.
 - Read/unread tracking: stories are marked read when comments, the article, or the link/thread in a browser are opened (`✓` marker + muted title), with an unread-only filter (`u`) and persisted history.
 - Bookmarks: save/unsave the selected story (`s`), a bookmarks view (`B`), and persistence in `state.json`.
 - Themes: `dark`, `light`, and `ansi` (16-color) palettes via `ui.theme` in config or `PINCER_THEME`.
+- Detailed architecture documentation (`ARCHITECTURE.md`): runtime loop, state machine, caching/prefetch, concurrency, rendering, testing, invariants, and extension guide.
 - Progressive Hacker News comment loading.
 - Story-page background prefetch and cache reuse.
 - Startup/performance/network/UI runtime configuration via config file and environment variables.
@@ -21,4 +22,9 @@ All notable changes to this project are documented in this file.
 ### Changed
 
 - Startup defaults now target Lobsters Hottest page 1, with optional persisted feed/page restore.
+- Story list: read (`✓`) and bookmark (`★`) markers render only when they apply, removing the blank left gutter ahead of unread/unbookmarked headlines.
 - Documentation and project status alignment with current behavior.
+
+### Fixed
+
+- Updated the HTTP/TLS dependency stack to clear RustSec advisories (rustls, rustls-webpki, webpki-roots, quinn-proto, url) and unsound/yanked warnings (tokio, rustix, lru, chacha20); `cargo audit` is clean.

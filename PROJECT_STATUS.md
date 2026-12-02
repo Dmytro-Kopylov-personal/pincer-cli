@@ -4,7 +4,9 @@ A terminal client for Lobsters + Hacker News, built with Rust + ratatui.
 
 ## Status
 
-Functional local prototype with responsive comments browsing, explicit flow-state management, persistence, and CI/release workflows.
+Functional local client with responsive list, comments, and article browsing;
+explicit flow-state management; paged/infinite navigation; read tracking and
+bookmarks; persistence; and CI/release workflows.
 
 ## Current functionality
 
@@ -63,6 +65,14 @@ Functional local prototype with responsive comments browsing, explicit flow-stat
 
 ## Architecture
 
+`main.rs` owns the terminal loop and background loaders; `app.rs` owns all
+mutable state and the flow machine; `api.rs` adapts Lobsters/HN and extracts
+articles; `ui.rs` renders. Results arrive over channels and are applied only if
+still current; caches are bounded and revalidated with a TTL.
+
+Detailed design, invariants, and extension guidance:
+[ARCHITECTURE.md](ARCHITECTURE.md).
+
 - `src/main.rs`: terminal loop, input handling, flow transitions, background loaders (stories/comments/article), persistence load/save hooks.
 - `src/app.rs`: app flow state machine, comments/wrap caches, article state, search/collapse/profiling state, read tracking + unread filter, bookmarks view, selection/navigation helpers.
 - `src/api.rs`: provider adapters + HTTP fetch, mixed-feed interleaving, article readability extraction, shared client, timeout/retry logic, permalink builder, and HN comment-tree flattening.
@@ -76,6 +86,15 @@ Functional local prototype with responsive comments browsing, explicit flow-stat
 
 - Current suite passes (`cargo test --quiet`).
 - Clippy-clean with strict warnings enabled in the local review loop.
+- `cargo audit` is clean; the hosted CI `test` and `audit` jobs pass.
+
+## Documentation
+
+- [README.md](README.md) — features, controls, configuration.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — runtime model, state machine, caching,
+  fetching, rendering, testing, invariants, and extension guide.
+- [CHANGELOG.md](CHANGELOG.md) — change history.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow and checks.
 
 ## Dev workflow
 
@@ -90,7 +109,7 @@ Functional local prototype with responsive comments browsing, explicit flow-stat
 
 ## Open items
 
-- Verify CI/release workflows on hosted CI after pushing the port.
+- Keep the dependency audit green as upstream advisories land (the CI `audit` job is now passing).
 - Expand release artifacts beyond Linux x86_64 if multi-platform distribution is required.
 - Configure GitHub environment protection rules for `release` and protected tag policies in repository settings.
 

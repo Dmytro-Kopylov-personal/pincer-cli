@@ -4,6 +4,8 @@ Terminal client for Lobsters and Hacker News.
 
 Supports story listing, a unified mixed feed, threaded comments, an in-terminal article reader, search, read tracking, bookmarks, paging/infinite scroll, and browser-open actions.
 
+For internals — runtime loop, state machine, caching/prefetch, and concurrency — see [ARCHITECTURE.md](ARCHITECTURE.md).
+
 ## Screenshots
 
 ### Main page
@@ -55,7 +57,7 @@ Supports story listing, a unified mixed feed, threaded comments, an in-terminal 
 
 ### Requirements
 
-- Rust stable toolchain (1.70+ recommended)
+- Rust stable toolchain 1.96+ (see `rust-toolchain.toml`)
 - Cargo
 
 ### Run
@@ -159,14 +161,25 @@ The bookmarks view reuses the `List` state and swaps the story source; it is not
 
 ## Architecture
 
-- `src/main.rs`: terminal loop, input handling, flow transitions, background loaders (stories/comments/article), persistence load/save hooks.
-- `src/app.rs`: app flow state machine, comments/wrap caches, article state, search/collapse/profiling state, read tracking + unread filter, bookmarks view, selection/navigation helpers.
-- `src/api.rs`: provider adapters for Lobsters + HN, mixed-feed merging, HTTP fetch, article readability extraction, timeout/retry logic, and permalink helpers.
-- `src/cache.rs`: TTL story caches plus on-disk story/comments cache.
-- `src/settings.rs`: config + environment resolution.
-- `src/state.rs`: persisted local state load/save (selection, read history, bookmarks; startup defaults to Lobsters Hottest page 1).
-- `src/ui.rs`: ratatui rendering for list/comments/article/status + help overlay, theme palettes (dark/light/ansi).
-- `tests/*.rs`: render-oriented regression tests via `ratatui::TestBackend`.
+At a high level: `main.rs` owns the terminal loop and spawns background loaders;
+`app.rs` owns all mutable state and the flow machine; `api.rs` adapts Lobsters/HN
+and performs article extraction; `ui.rs` renders. Network results arrive over
+channels and are applied only if still current. Caches are bounded in memory and
+backed by an on-disk cache with TTL-based revalidation.
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the detailed design: runtime loop and
+redraw discipline, flow state machine, per-feed state and infinite scroll,
+read/bookmark identity, All-feed merging, caching/prefetch policy, article
+pipeline, themes, testing strategy, extension guide, invariants, and known
+limitations.
+
+## Documentation
+
+- [README.md](README.md) — features, controls, configuration.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — internals and design decisions.
+- [PROJECT_STATUS.md](PROJECT_STATUS.md) — current state and open items.
+- [CHANGELOG.md](CHANGELOG.md) — change history.
+- [CONTRIBUTING.md](CONTRIBUTING.md) — development workflow and checks.
 
 ---
 
@@ -271,6 +284,9 @@ palette. Override at runtime with `PINCER_THEME=dark|light|ansi`.
 
 ## Development
 
+Read [ARCHITECTURE.md](ARCHITECTURE.md) before making structural changes; it
+documents the invariants that keep the loop responsive and the caches correct.
+
 Run tests:
 
 ```bash
@@ -285,6 +301,7 @@ Run the local quality/security loop:
 
 ## Project policies
 
+- Architecture: `ARCHITECTURE.md`
 - Contributing: `CONTRIBUTING.md`
 - Code of Conduct: `CODE_OF_CONDUCT.md`
 - Security policy: `SECURITY.md`
