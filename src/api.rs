@@ -80,6 +80,14 @@ pub struct Story {
     pub feed: Feed,
 }
 
+impl Story {
+    /// Stable identity for caches, read history, and bookmarks.
+    #[must_use]
+    pub fn key(&self) -> String {
+        story_key(self.feed, &self.short_id)
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, Clone)]
 pub struct Comment {
     pub short_id: String,
@@ -200,6 +208,30 @@ pub fn comment_permalink_url(feed: Feed, story_short_id: &str, comment_short_id:
             format!("https://lobste.rs/s/{story_short_id}#c_{comment_short_id}")
         }
     }
+}
+
+/// Stable story identity across feeds and sessions: the provider plus its
+/// native id. The same Lobsters story can appear in Hottest and Newest, and a
+/// Lobsters id may collide with an unrelated HN id, so the feed alone is not
+/// an identity.
+#[must_use]
+pub fn story_key(feed: Feed, short_id: &str) -> String {
+    let source = match feed.source() {
+        Some(Source::Lobsters) => "lobsters",
+        Some(Source::HackerNews) => "hn",
+        None => "all",
+    };
+    format!("{source}:{short_id}")
+}
+
+/// Whether a URL is safe to hand to the OS browser opener. Provider payloads
+/// are untrusted; restricting to HTTP(S) avoids opening local files or custom
+/// URI handlers.
+#[must_use]
+pub fn is_web_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .map(|parsed| matches!(parsed.scheme(), "http" | "https"))
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -731,7 +763,11 @@ fn collect_hn_comments(kids: &[u64], depth: usize, out: &mut Vec<Comment>) -> an
                 handles.push(scope.spawn(move || fetch_hn_item(*id)));
             }
             for handle in handles {
-                fetched.push(handle.join().expect("HN comment worker thread panicked"));
+                fetched.push(
+                    handle.join().unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("HN comment worker thread panicked"))
+                    }),
+                );
             }
         });
 
@@ -789,7 +825,11 @@ where
                 handles.push(scope.spawn(move || fetch_hn_item(*id)));
             }
             for handle in handles {
-                fetched.push(handle.join().expect("HN comment worker thread panicked"));
+                fetched.push(
+                    handle.join().unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!("HN comment worker thread panicked"))
+                    }),
+                );
             }
         });
 
@@ -985,8 +1025,8 @@ mod tests {
     use std::str::FromStr;
 
     use super::{
-        comment_permalink_url, extract_article_text, interleave_stories, stories_feed_url, Feed,
-        Story, TAB_FEEDS,
+        comment_permalink_url, extract_article_text, interleave_stories, is_web_url,
+        stories_feed_url, story_key, Feed, Story, TAB_FEEDS,
     };
 
     fn story(id: &str, feed: Feed) -> Story {
@@ -1108,6 +1148,28 @@ mod tests {
         let story: Story = serde_json::from_str(json).unwrap();
         assert_eq!(story.feed, Feed::Hottest);
         assert!(story.description_plain.is_empty());
+    }
+
+    #[test]
+    fn story_identity_is_source_scoped_not_feed_scoped() {
+        assert_eq!(story_key(Feed::Hottest, "123"), "lobsters:123");
+        assert_eq!(story_key(Feed::Newest, "123"), "lobsters:123");
+        assert_eq!(story_key(Feed::HnTop, "123"), "hn:123");
+        assert_ne!(
+            story_key(Feed::Hottest, "123"),
+            story_key(Feed::HnTop, "123")
+        );
+        assert_eq!(story("l1", Feed::Hottest).key(), "lobsters:l1");
+    }
+
+    #[test]
+    fn only_http_urls_are_considered_openable() {
+        assert!(is_web_url("https://example.com/story"));
+        assert!(is_web_url("HTTP://example.com/story"));
+        assert!(!is_web_url("file:///etc/passwd"));
+        assert!(!is_web_url("javascript:alert(1)"));
+        assert!(!is_web_url("mailto:alice@example.com"));
+        assert!(!is_web_url("not a url"));
     }
 
     #[test]

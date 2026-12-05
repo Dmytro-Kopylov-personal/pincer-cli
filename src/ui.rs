@@ -11,6 +11,7 @@ use ratatui::{
     },
     Frame,
 };
+use unicode_width::UnicodeWidthStr;
 
 const MAX_THREAD_INDENT_LEVEL: usize = 6;
 
@@ -219,7 +220,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
                 None => ("[?] ", palette.muted),
             };
             spans.push(Span::styled(token, Style::default().fg(color)));
-            prefix_width += token.chars().count();
+            prefix_width += token.width();
         }
         // Non-color state cues, rendered only when they apply. Reserving blank
         // columns for the common unread/unbookmarked case pushed every
@@ -233,7 +234,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
         }
         if !state_marker.is_empty() {
             state_marker.push(' ');
-            prefix_width += state_marker.chars().count();
+            prefix_width += state_marker.width();
             spans.push(Span::styled(
                 state_marker,
                 Style::default().fg(palette.muted),
@@ -244,27 +245,27 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
             Style::default().fg(if read { palette.muted } else { palette.text }),
         ));
 
-        let mut remaining = inner_width.saturating_sub(prefix_width + s.title.len());
+        let mut remaining = inner_width.saturating_sub(prefix_width + s.title.width());
 
         // Try adding comment count
         let cc_text = format!("  ({}c)", s.comment_count);
-        if cc_text.len() <= remaining {
-            remaining = remaining.saturating_sub(cc_text.len());
+        if cc_text.width() <= remaining {
+            remaining = remaining.saturating_sub(cc_text.width());
             spans.push(Span::styled(cc_text, Style::default().fg(palette.muted)));
         }
 
         // Try adding tags
         if !s.tags.is_empty() {
             let tags_str = format!("  [{}]", s.tags.join(","));
-            if tags_str.len() <= remaining {
-                remaining = remaining.saturating_sub(tags_str.len());
+            if tags_str.width() <= remaining {
+                remaining = remaining.saturating_sub(tags_str.width());
                 spans.push(Span::styled(tags_str, Style::default().fg(palette.tag)));
             }
         }
 
         // Try adding submitter
         let user_text = format!("  by {}", s.submitter_user);
-        if user_text.len() <= remaining {
+        if user_text.width() <= remaining {
             spans.push(Span::styled(user_text, Style::default().fg(palette.muted)));
         }
 

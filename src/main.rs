@@ -27,6 +27,7 @@ const ALL_FEEDS: [api::Feed; 4] = [
 ];
 
 struct CommentsLoadResult {
+    feed: api::Feed,
     short_id: String,
     stage: CommentsLoadStage,
     result: Result<api::StoryDetail, String>,
@@ -56,6 +57,7 @@ struct StoriesPrefetchResult {
 }
 
 struct ArticleLoadResult {
+    feed: api::Feed,
     short_id: String,
     result: Result<api::ArticleText, String>,
     elapsed_ms: u128,
@@ -66,6 +68,22 @@ struct ArticleLoadResult {
 struct InputConfig {
     keymap: Keymap,
     settings: settings::RuntimeSettings,
+}
+
+/// Session selection to restore once the first feed page arrives.
+struct RestoredState {
+    selection: Option<usize>,
+    story: Option<String>,
+}
+
+/// Restores the terminal on normal exit and during panic unwinding.
+struct TerminalRestore;
+
+impl Drop for TerminalRestore {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    }
 }
 
 fn main() -> Result<()> {
@@ -88,6 +106,7 @@ fn main() -> Result<()> {
     }
 
     enable_raw_mode()?;
+    let _terminal_restore = TerminalRestore;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
@@ -114,7 +133,8 @@ fn main() -> Result<()> {
     app.feed = settings.startup_feed;
     app.page = settings.startup_page;
     let mut restored_selection: Option<usize> = None;
-    let mut recent_story_ids: Vec<String> = Vec::new();
+    let mut restored_story: Option<String> = None;
+    let mut recent_story_keys: Vec<String> = Vec::new();
     match state::load_state() {
         Ok(Some(saved)) => {
             if settings.restore_feed_page {
@@ -122,20 +142,25 @@ fn main() -> Result<()> {
                 app.page = saved.page.max(1);
             }
             restored_selection = Some(saved.selected);
-            recent_story_ids = saved.recent_story_ids;
+            restored_story = saved.selected_story;
+            app.hide_read = saved.hide_read;
+            recent_story_keys = saved.recent_story_keys;
             app.load_read_history(saved.read_stories);
             app.load_bookmarks(saved.bookmarks);
         }
         Ok(None) => {}
         Err(e) => app.status = format!("State load warning: {}", e),
     }
-    // Preload recently viewed comments from disk
-    for short_id in &recent_story_ids {
-        if let Some(detail) = cache::load_comments_from_disk(short_id) {
-            app.cache_story_detail(short_id.clone(), detail);
+    // Preload recently viewed comments from disk.
+    for key in &recent_story_keys {
+        let Some((feed, short_id)) = parse_story_key(key) else {
+            continue;
+        };
+        if let Some(detail) = cache::load_comments_from_disk(feed, short_id) {
+            app.cache_story_detail(feed, short_id.to_string(), detail);
         }
     }
-    app.recent_story_ids = recent_story_ids;
+    app.recent_story_keys = recent_story_keys;
     let (comments_tx, comments_rx) = mpsc::channel::<CommentsLoadResult>();
     let result = run(
         &mut terminal,
@@ -143,23 +168,15 @@ fn main() -> Result<()> {
         keymap,
         &comments_tx,
         &comments_rx,
-        restored_selection,
+        RestoredState {
+            selection: restored_selection,
+            story: restored_story,
+        },
         settings,
     );
-    if let Err(e) = state::save_state(&state::PersistedState {
-        feed: app.feed,
-        page: app.page,
-        selected: app.feed_selection(),
-        recent_story_ids: app.recent_story_ids.clone(),
-        read_stories: app.read_history(),
-        bookmarks: app.bookmarks.clone(),
-    }) {
+    if let Err(e) = persist_state(&app) {
         eprintln!("Failed to save state: {e}");
     }
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
 
     result
 }
@@ -170,9 +187,13 @@ fn run(
     keymap: Keymap,
     comments_tx: &Sender<CommentsLoadResult>,
     comments_rx: &Receiver<CommentsLoadResult>,
-    restored_selection: Option<usize>,
+    restored: RestoredState,
     settings: settings::RuntimeSettings,
 ) -> Result<()> {
+    let RestoredState {
+        selection: restored_selection,
+        story: restored_story,
+    } = restored;
     let (stories_tx, stories_rx) = mpsc::channel::<StoriesLoadResult>();
     let (prefetch_tx, prefetch_rx) = mpsc::channel::<StoriesPrefetchResult>();
     let (article_tx, article_rx) = mpsc::channel::<ArticleLoadResult>();
@@ -215,8 +236,11 @@ fn run(
         }
     }
     let mut pending_restored_selection = restored_selection;
+    let mut pending_restored_story = restored_story;
     let mut last_keepalive = Instant::now();
     let mut last_tab_top_refresh = Instant::now();
+    let mut last_autosave = Instant::now();
+    let mut state_dirty = false;
 
     loop {
         app.tick_frame();
@@ -290,11 +314,23 @@ fn run(
                 settings.prefetch_max_pages,
             );
         }
-        if let Some(saved) = pending_restored_selection {
+        if !app.stories_loading {
             let visible = app.visible_story_count();
-            if !app.stories_loading && visible > 0 {
-                app.selected = saved.min(visible - 1);
+            if visible > 0
+                && (pending_restored_story.is_some() || pending_restored_selection.is_some())
+            {
+                let fallback = pending_restored_selection.unwrap_or(0);
+                app.restore_selection(pending_restored_story.as_deref(), fallback);
+                pending_restored_story = None;
                 pending_restored_selection = None;
+                app.mark_needs_redraw();
+            }
+        }
+        if state_dirty && last_autosave.elapsed() >= Duration::from_secs(5) {
+            last_autosave = Instant::now();
+            state_dirty = false;
+            if let Err(error) = persist_state(app) {
+                app.status = format!("State save warning: {error}");
                 app.mark_needs_redraw();
             }
         }
@@ -328,6 +364,7 @@ fn run(
                         &article_tx,
                         InputConfig { keymap, settings },
                     );
+                    state_dirty = true;
                     // Reload after mode toggle
                     if app.needs_initial_load {
                         app.needs_initial_load = false;
@@ -666,23 +703,25 @@ fn apply_comments_load_results(app: &mut App, comments_rx: &Receiver<CommentsLoa
         match comments_rx.try_recv() {
             Ok(loaded) => {
                 let CommentsLoadResult {
+                    feed,
                     short_id,
                     stage,
                     result,
                     elapsed_ms,
                 } = loaded;
-                let is_current = app.pending_comment_story_id.as_deref() == Some(short_id.as_str());
+                let is_current = app.pending_comment_feed == Some(feed)
+                    && app.pending_comment_story_id.as_deref() == Some(short_id.as_str());
                 match (is_current, stage, result) {
                     // Cancelled load (user pressed Esc): still cache the final
                     // data so re-entering the story is a cache hit, but never
                     // touch the UI.
                     (false, CommentsLoadStage::Final, Ok(detail)) => {
-                        cache::save_comments_to_disk_bg(short_id.clone(), &detail);
-                        app.cache_story_detail(short_id, detail);
+                        cache::save_comments_to_disk_bg(feed, short_id.clone(), &detail);
+                        app.cache_story_detail(feed, short_id, detail);
                     }
                     (true, CommentsLoadStage::Partial, Ok(detail)) => {
                         let comments_len = detail.comments.len();
-                        app.load_comments_partial(&short_id, detail);
+                        app.load_comments_partial(feed, &short_id, detail);
                         app.status = format!(
                             "{} comments loaded in {}ms (loading more...)",
                             comments_len, elapsed_ms
@@ -690,10 +729,10 @@ fn apply_comments_load_results(app: &mut App, comments_rx: &Receiver<CommentsLoa
                     }
                     (true, CommentsLoadStage::Final, Ok(detail)) => {
                         let comments_len = detail.comments.len();
-                        cache::save_comments_to_disk_bg(short_id.clone(), &detail);
-                        app.cache_story_detail(short_id.clone(), detail.clone());
-                        track_recent_story(app, &short_id);
-                        app.load_comments_detail(&short_id, detail);
+                        cache::save_comments_to_disk_bg(feed, short_id.clone(), &detail);
+                        app.cache_story_detail(feed, short_id.clone(), detail.clone());
+                        track_recent_story(app, feed, &short_id);
+                        app.load_comments_detail(feed, &short_id, detail);
                         app.last_comments_load_ms = Some(elapsed_ms);
                         app.status =
                             format!("{} comments loaded in {}ms", comments_len, elapsed_ms);
@@ -720,7 +759,7 @@ fn refresh_current_comments(
         app.status = String::from("No story open");
         return;
     };
-    app.invalidate_story_cache(&story.short_id);
+    app.invalidate_story_cache(story.feed, &story.short_id);
     open_comments_for_story(app, story, comments_tx, settings);
 }
 
@@ -1101,7 +1140,7 @@ fn refresh_current_article(app: &mut App, article_tx: &Sender<ArticleLoadResult>
         app.status = String::from("No article open");
         return;
     };
-    app.invalidate_article_cache(&story.short_id);
+    app.invalidate_article_cache(story.feed, &story.short_id);
     open_article_for_story(app, story, article_tx);
 }
 
@@ -1120,7 +1159,7 @@ fn open_article_for_story(
     app.mark_story_read(feed, &short_id);
     let is_local_text = url.is_empty() || url == comments_url;
 
-    app.begin_article(short_id.clone(), title.clone());
+    app.begin_article(feed, short_id.clone(), title.clone());
     if is_local_text {
         let text = description_plain.trim().to_string();
         if text.is_empty() {
@@ -1134,7 +1173,7 @@ fn open_article_for_story(
         return;
     }
 
-    if let Some(cached) = app.cached_article(&short_id) {
+    if let Some(cached) = app.cached_article(feed, &short_id) {
         app.load_article_text(cached.title, cached.text);
         app.status = String::from("Loaded article (cached)");
         return;
@@ -1146,6 +1185,7 @@ fn open_article_for_story(
         let started = Instant::now();
         let result = api::fetch_article(&url).map_err(|e| e.to_string());
         let _ = sender.send(ArticleLoadResult {
+            feed,
             short_id,
             result,
             elapsed_ms: started.elapsed().as_millis(),
@@ -1159,13 +1199,15 @@ fn apply_article_load_results(app: &mut App, article_rx: &Receiver<ArticleLoadRe
             Ok(loaded) => {
                 // Only apply results for the story whose article view is
                 // currently open; stale fetches are dropped.
-                if app.article_story_short_id.as_deref() != Some(loaded.short_id.as_str()) {
+                if app.article_story_feed != Some(loaded.feed)
+                    || app.article_story_short_id.as_deref() != Some(loaded.short_id.as_str())
+                {
                     continue;
                 }
                 app.clear_article_loading();
                 match loaded.result {
                     Ok(article) => {
-                        app.cache_article(loaded.short_id, article.clone());
+                        app.cache_article(loaded.feed, loaded.short_id, article.clone());
                         app.load_article_text(article.title, article.text);
                         app.status = format!("Loaded article in {}ms", loaded.elapsed_ms);
                     }
@@ -1180,10 +1222,33 @@ fn apply_article_load_results(app: &mut App, article_rx: &Receiver<ArticleLoadRe
     }
 }
 
-fn track_recent_story(app: &mut App, short_id: &str) {
-    app.recent_story_ids.retain(|id| id != short_id);
-    app.recent_story_ids.insert(0, short_id.to_string());
-    app.recent_story_ids.truncate(10);
+fn track_recent_story(app: &mut App, feed: api::Feed, short_id: &str) {
+    app.record_recent_story(feed, short_id);
+}
+
+/// Parses a `<source>:<short_id>` key. The concrete feed matters only for
+/// disk-cache path selection; both feeds of a source share the same cache key.
+fn parse_story_key(key: &str) -> Option<(api::Feed, &str)> {
+    let (source, short_id) = key.split_once(':')?;
+    let feed = match source {
+        "lobsters" => api::Feed::Hottest,
+        "hn" => api::Feed::HnTop,
+        _ => return None,
+    };
+    (!short_id.is_empty()).then_some((feed, short_id))
+}
+
+fn persist_state(app: &App) -> Result<()> {
+    state::save_state(&state::PersistedState {
+        feed: app.feed,
+        page: app.page,
+        selected: app.feed_selection(),
+        selected_story: app.feed_selected_story_key(),
+        hide_read: app.hide_read,
+        recent_story_keys: app.recent_story_keys.clone(),
+        read_stories: app.read_history(),
+        bookmarks: app.bookmarks.clone(),
+    })
 }
 
 fn open_comments(
@@ -1212,14 +1277,14 @@ fn open_comments_for_story(
     app.set_current_story(story);
     app.mark_story_read(feed, &short_id);
 
-    if let Some(detail) = app.cached_story_detail(&short_id) {
-        track_recent_story(app, &short_id);
-        app.load_comments_detail(&short_id, detail);
+    if let Some(detail) = app.cached_story_detail(feed, &short_id) {
+        track_recent_story(app, feed, &short_id);
+        app.load_comments_detail(feed, &short_id, detail);
         app.status = format!("{} comments (cached)", app.comments.len());
         return;
     }
 
-    app.begin_comments_loading(short_id.clone(), loading_title);
+    app.begin_comments_loading(feed, short_id.clone(), loading_title);
     let sender = comments_tx.clone();
     thread::spawn(move || {
         let started = Instant::now();
@@ -1231,6 +1296,7 @@ fn open_comments_for_story(
                 settings.hn_progressive_step_comments,
                 |partial| {
                     let _ = sender.send(CommentsLoadResult {
+                        feed,
                         short_id: short_id.clone(),
                         stage: CommentsLoadStage::Partial,
                         result: Ok(partial),
@@ -1241,6 +1307,7 @@ fn open_comments_for_story(
             .map_err(|e| e.to_string());
 
             let _ = sender.send(CommentsLoadResult {
+                feed,
                 short_id,
                 stage: CommentsLoadStage::Final,
                 result: final_result,
@@ -1251,6 +1318,7 @@ fn open_comments_for_story(
 
         let final_result = api::fetch_story_detail(feed, &short_id).map_err(|e| e.to_string());
         let _ = sender.send(CommentsLoadResult {
+            feed,
             short_id,
             stage: CommentsLoadStage::Final,
             result: final_result,
@@ -1269,6 +1337,25 @@ fn story_for_open(app: &App) -> Option<&api::Story> {
     }
 }
 
+/// Opens a provider-supplied URL only when it is HTTP(S). Returns true when the
+/// OS opener accepted it.
+fn open_web_url(app: &mut App, url: &str, opened: &str, error_prefix: &str) -> bool {
+    if !api::is_web_url(url) {
+        app.status = String::from("Refusing to open a non-HTTP(S) URL");
+        return false;
+    }
+    match open::that(url) {
+        Ok(_) => {
+            app.status = opened.to_string();
+            true
+        }
+        Err(error) => {
+            app.status = format!("{error_prefix}: {error}");
+            false
+        }
+    }
+}
+
 fn open_main_link(app: &mut App) {
     let story = match story_for_open(app) {
         Some(story) => story,
@@ -1284,12 +1371,8 @@ fn open_main_link(app: &mut App) {
     }
     let feed = story.feed;
     let short_id = story.short_id.clone();
-    match open::that(url) {
-        Ok(_) => {
-            app.mark_story_read(feed, &short_id);
-            app.status = String::from("Opened story link");
-        }
-        Err(e) => app.status = format!("Error opening story link: {}", e),
+    if open_web_url(app, &url, "Opened story link", "Error opening story link") {
+        app.mark_story_read(feed, &short_id);
     }
 }
 
@@ -1303,12 +1386,14 @@ fn open_comments_in_browser(app: &mut App) {
     };
     let feed = story.feed;
     let short_id = story.short_id.clone();
-    match open::that(story.comments_url.clone()) {
-        Ok(_) => {
-            app.mark_story_read(feed, &short_id);
-            app.status = String::from("Opened comments page");
-        }
-        Err(e) => app.status = format!("Error opening comments page: {}", e),
+    let url = story.comments_url.clone();
+    if open_web_url(
+        app,
+        &url,
+        "Opened comments page",
+        "Error opening comments page",
+    ) {
+        app.mark_story_read(feed, &short_id);
     }
 }
 
@@ -1330,8 +1415,10 @@ fn open_comment_permalink(app: &mut App) {
         }
     };
     let url = api::comment_permalink_url(feed, &story_short_id, &comment.short_id);
-    match open::that(url) {
-        Ok(_) => app.status = String::from("Opened comment permalink"),
-        Err(e) => app.status = format!("Error opening comment permalink: {}", e),
-    }
+    open_web_url(
+        app,
+        &url,
+        "Opened comment permalink",
+        "Error opening comment permalink",
+    );
 }

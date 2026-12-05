@@ -28,3 +28,8 @@ All notable changes to this project are documented in this file.
 ### Fixed
 
 - Updated the HTTP/TLS dependency stack to clear RustSec advisories (rustls, rustls-webpki, webpki-roots, quinn-proto, url) and unsound/yanked warnings (tokio, rustix, lru, chacha20); `cargo audit` is clean.
+- State durability: atomic temp-file/rename writes, a 5-second activity autosave, and selection restored by source-scoped story key (with the visible index as fallback). The unread filter is now persisted so restored selections keep their meaning.
+- Source-scoped comment and article caches (memory and disk) plus feed-aware in-flight matching, so colliding Lobsters/HN ids cannot serve each other's content.
+- Story-list metadata now fits by Unicode display width, fixing lost metadata and misalignment for CJK/emoji titles.
+- Browser actions refuse non-HTTP(S) URLs before invoking the OS opener.
+- A panicking HN comment worker no longer aborts the load, and a terminal guard restores the screen during panic unwinding.

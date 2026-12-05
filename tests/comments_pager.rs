@@ -1,4 +1,4 @@
-use pincer_cli::api::{Comment, StoryDetail};
+use pincer_cli::api::{Comment, Feed, StoryDetail};
 use pincer_cli::app::{App, View};
 use ratatui::{backend::TestBackend, Terminal};
 
@@ -138,13 +138,13 @@ fn esc_then_reenter_keeps_selection_for_the_same_story() {
         mk_comment("small1", "hello"),
         mk_comment("small2", "hello"),
     ];
-    app.load_comments_detail("s1", story_detail(comments.clone()));
+    app.load_comments_detail(Feed::Hottest, "s1", story_detail(comments.clone()));
     app.comment_selected = 1;
     let out1 = render(&mut app, 80, 24);
     assert!(out1.contains("user_small1"), "scroll-down view ok");
 
     app.return_to_list();
-    app.load_comments_detail("s1", story_detail(comments));
+    app.load_comments_detail(Feed::Hottest, "s1", story_detail(comments));
 
     assert_eq!(app.comment_selected, 1, "re-entry must keep the selection");
     let out2 = render(&mut app, 80, 24);
@@ -158,12 +158,20 @@ fn esc_then_reenter_keeps_selection_for_the_same_story() {
 fn opening_a_different_story_resets_selection_and_search() {
     let mut app = App::new();
     app.enter_comments_view();
-    app.load_comments_detail("s1", story_detail(vec![mk_comment("a1", "rust is great")]));
+    app.load_comments_detail(
+        Feed::Hottest,
+        "s1",
+        story_detail(vec![mk_comment("a1", "rust is great")]),
+    );
     app.search_input = "rust".to_string();
     app.apply_search();
     app.comment_selected = 0;
 
-    app.load_comments_detail("s2", story_detail(vec![mk_comment("b1", "hello world")]));
+    app.load_comments_detail(
+        Feed::Hottest,
+        "s2",
+        story_detail(vec![mk_comment("b1", "hello world")]),
+    );
 
     assert_eq!(app.comment_selected, 0);
     assert!(
@@ -182,7 +190,7 @@ fn opening_a_different_story_resets_selection_and_search() {
 #[test]
 fn return_to_list_cancels_a_pending_comments_load() {
     let mut app = App::new();
-    app.begin_comments_loading("s1".to_string(), "story".to_string());
+    app.begin_comments_loading(Feed::Hottest, "s1".to_string(), "story".to_string());
     assert!(app.comments_loading);
 
     app.return_to_list();

@@ -50,9 +50,22 @@ fn stories_cache_path(feed: Feed, page: u32) -> anyhow::Result<PathBuf> {
     Ok(dir.join(format!("stories_{}_p{}.json", feed.as_str(), page)))
 }
 
-fn comments_cache_path(short_id: &str) -> anyhow::Result<PathBuf> {
+fn comments_cache_path(feed: Feed, short_id: &str) -> anyhow::Result<PathBuf> {
     let dir = cache_dir()?;
-    Ok(dir.join(format!("comments_{}.json", short_id)))
+    // Source-level, not feed-level: Hottest and Newest share the same story and
+    // therefore the same in-memory cache entry.
+    let source = match feed.source() {
+        Some(crate::api::Source::Lobsters) => "lobsters",
+        Some(crate::api::Source::HackerNews) => "hn",
+        None => "all",
+    };
+    Ok(dir.join(format!("comments_{source}_{short_id}.json")))
+}
+
+/// Legacy path used before comment caches were source-scoped.
+fn legacy_comments_cache_path(short_id: &str) -> anyhow::Result<PathBuf> {
+    let dir = cache_dir()?;
+    Ok(dir.join(format!("comments_{short_id}.json")))
 }
 
 // ---------------------------------------------------------------------------
@@ -106,8 +119,8 @@ struct SavedStoryDetail {
     comments: Vec<Comment>,
 }
 
-pub fn save_comments_to_disk(short_id: &str, detail: &StoryDetail) {
-    let path = match comments_cache_path(short_id) {
+pub fn save_comments_to_disk(feed: Feed, short_id: &str, detail: &StoryDetail) {
+    let path = match comments_cache_path(feed, short_id) {
         Ok(p) => p,
         Err(_) => return,
     };
@@ -124,8 +137,8 @@ pub fn save_comments_to_disk(short_id: &str, detail: &StoryDetail) {
     }
 }
 
-pub fn save_comments_to_disk_bg(short_id: String, detail: &StoryDetail) {
-    let path = match comments_cache_path(&short_id) {
+pub fn save_comments_to_disk_bg(feed: Feed, short_id: String, detail: &StoryDetail) {
+    let path = match comments_cache_path(feed, &short_id) {
         Ok(p) => p,
         Err(_) => return,
     };
@@ -144,8 +157,11 @@ pub fn save_comments_to_disk_bg(short_id: String, detail: &StoryDetail) {
     }
 }
 
-pub fn load_comments_from_disk(short_id: &str) -> Option<StoryDetail> {
-    let path = comments_cache_path(short_id).ok()?;
+pub fn load_comments_from_disk(feed: Feed, short_id: &str) -> Option<StoryDetail> {
+    let path = comments_cache_path(feed, short_id)
+        .ok()
+        .filter(|path| path.exists())
+        .or_else(|| legacy_comments_cache_path(short_id).ok())?;
     let json = fs::read_to_string(path).ok()?;
     let saved: SavedStoryDetail = serde_json::from_str(&json).ok()?;
     Some(StoryDetail {

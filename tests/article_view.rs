@@ -39,7 +39,7 @@ fn rendered_text(buf: &Buffer) -> String {
 fn article_view_renders_title_and_wrapped_body() {
     let mut app = App::new();
     app.stories = vec![story()];
-    app.begin_article("s1".to_string(), "Story title".to_string());
+    app.begin_article(Feed::Hottest, "s1".to_string(), "Story title".to_string());
     app.load_article_text(
         "Story title".to_string(),
         "paragraph one with plenty of words to wrap\n\nparagraph two continues the body text"
@@ -63,7 +63,7 @@ fn article_view_renders_title_and_wrapped_body() {
 fn article_loading_and_error_states_render_recovery_hints() {
     let mut app = App::new();
     app.stories = vec![story()];
-    app.begin_article("s1".to_string(), "Story title".to_string());
+    app.begin_article(Feed::Hottest, "s1".to_string(), "Story title".to_string());
     app.begin_article_fetch("https://example.com/s1".to_string());
     let text = rendered_text(&render(&mut app, 60, 20));
     assert!(text.contains("Loading article..."));
@@ -79,7 +79,7 @@ fn article_loading_and_error_states_render_recovery_hints() {
 fn long_article_scrolls_without_overflowing_borders() {
     let mut app = App::new();
     app.stories = vec![story()];
-    app.begin_article("s1".to_string(), "Story title".to_string());
+    app.begin_article(Feed::Hottest, "s1".to_string(), "Story title".to_string());
     let long_body: String = (0..120)
         .map(|i| format!("sentence number {i} keeps the text flowing."))
         .collect::<Vec<_>>()
@@ -112,7 +112,7 @@ fn long_article_scrolls_without_overflowing_borders() {
 fn article_search_jumps_to_match_region() {
     let mut app = App::new();
     app.stories = vec![story()];
-    app.begin_article("s1".to_string(), "Story title".to_string());
+    app.begin_article(Feed::Hottest, "s1".to_string(), "Story title".to_string());
     let body: String = (0..40)
         .map(|i| format!("filler line number {i} with nothing to find"))
         .chain(std::iter::once("the TARGET phrase sits here".to_string()))

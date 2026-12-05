@@ -149,6 +149,17 @@ fn unread_unbookmarked_rows_have_no_left_gutter() {
 }
 
 #[test]
+fn wide_unicode_titles_keep_metadata_by_display_width() {
+    let mut app = App::new();
+    app.stories = vec![story("a", Feed::Hottest, "漢字漢字漢字漢字漢字")];
+    let text = rendered_text(&render(&mut app, 28, 20));
+    assert!(
+        text.contains("(4c)"),
+        "metadata fitting must use display width, not byte length: {text}"
+    );
+}
+
+#[test]
 fn mixed_feed_shows_source_tokens_per_story() {
     let mut app = App::new();
     app.feed = Feed::All;

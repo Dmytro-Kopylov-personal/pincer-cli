@@ -1,4 +1,4 @@
-use crate::api::{ArticleText, Comment, Feed, Source, Story, StoryDetail};
+use crate::api::{story_key, ArticleText, Comment, Feed, Story, StoryDetail};
 use crate::cache::CachedStories;
 use crate::config::Theme;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -135,7 +135,9 @@ pub struct App {
     pub comment_selected: usize,
     pub comments_loading: bool,
     pub pending_comment_story_id: Option<String>,
+    pub pending_comment_feed: Option<Feed>,
     comment_story_id: Option<String>,
+    comment_story_feed: Option<Feed>,
     /// The story whose comments/article are open. Kept separately from the
     /// list selection so mixed/bookmarked feeds and filters cannot retarget an
     /// in-flight view.
@@ -145,6 +147,7 @@ pub struct App {
     pending_stories_request_id: u64,
     /// The story whose article is (being) shown in the article view.
     pub article_story_short_id: Option<String>,
+    pub article_story_feed: Option<Feed>,
     pub article_loading: bool,
     /// URL of the in-flight article fetch, if any.
     pub article_pending_url: Option<String>,
@@ -181,7 +184,8 @@ pub struct App {
     pub needs_initial_load: bool,
     pub pending_refresh: bool,
     pub background_refreshing: bool,
-    pub recent_story_ids: Vec<String>,
+    /// Recently viewed story keys (`<source>:<short_id>`), newest first.
+    pub recent_story_keys: Vec<String>,
     stories_cache: HashMap<(Feed, u32), CachedStories>,
     stories_cache_order: VecDeque<(Feed, u32)>,
     prefetch_started_feeds: HashSet<Feed>,
@@ -211,12 +215,15 @@ impl App {
             comment_selected: 0,
             comments_loading: false,
             pending_comment_story_id: None,
+            pending_comment_feed: None,
             comment_story_id: None,
+            comment_story_feed: None,
             current_story: None,
             comments_scroll: 0,
             comments_viewport_height: 0,
             pending_stories_request_id: 0,
             article_story_short_id: None,
+            article_story_feed: None,
             article_loading: false,
             article_pending_url: None,
             article_title: String::new(),
@@ -246,7 +253,7 @@ impl App {
             needs_initial_load: false,
             pending_refresh: false,
             background_refreshing: false,
-            recent_story_ids: Vec::new(),
+            recent_story_keys: Vec::new(),
             stories_cache: HashMap::new(),
             stories_cache_order: VecDeque::new(),
             prefetch_started_feeds: HashSet::new(),
@@ -374,6 +381,15 @@ impl App {
         self.read_order.iter().cloned().collect()
     }
 
+    /// Records a viewed story for startup comment preloading. Keys are
+    /// source-scoped so a Lobsters id and an HN id cannot collide.
+    pub fn record_recent_story(&mut self, feed: Feed, short_id: &str) {
+        let key = story_key(feed, short_id);
+        self.recent_story_keys.retain(|existing| existing != &key);
+        self.recent_story_keys.insert(0, key);
+        self.recent_story_keys.truncate(10);
+    }
+
     pub fn load_bookmarks(&mut self, bookmarks: Vec<Story>) {
         self.bookmarks = bookmarks;
     }
@@ -431,11 +447,76 @@ impl App {
         }
     }
 
+    /// Visible feed indices, independent of the bookmarks view.
+    fn feed_visible_indices(&self) -> Vec<usize> {
+        if !self.hide_read {
+            (0..self.stories.len()).collect()
+        } else {
+            self.stories
+                .iter()
+                .enumerate()
+                .filter(|(_, story)| !self.is_story_read(story))
+                .map(|(index, _)| index)
+                .collect()
+        }
+    }
+
+    /// Identity of the currently selected story, used to restore selection
+    /// across restarts even if the list order or unread filter changed.
+    #[must_use]
+    pub fn selected_story_key(&self) -> Option<String> {
+        self.selected_story().map(|story| story.key())
+    }
+
+    /// Identity of the selected story in the *feed* (not the bookmarks view).
+    #[must_use]
+    pub fn feed_selected_story_key(&self) -> Option<String> {
+        let index = self.feed_selection();
+        self.feed_visible_indices()
+            .get(index)
+            .and_then(|&raw| self.stories.get(raw))
+            .map(|story| story.key())
+    }
+
+    /// Selects a story by source-scoped key. Returns false when the story is
+    /// not in the current visible list (for example, filtered out as read).
+    pub fn select_story_by_key(&mut self, key: &str) -> bool {
+        let position = self.visible_story_indices().into_iter().position(|raw| {
+            self.active_stories()
+                .get(raw)
+                .is_some_and(|story| story.key() == key)
+        });
+        match position {
+            Some(position) => {
+                self.selected = position;
+                self.needs_redraw = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Restores the session selection: prefer the source-scoped story key and
+    /// fall back to the saved visible index. Returns true when the key matched.
+    pub fn restore_selection(&mut self, story_key: Option<&str>, fallback: usize) -> bool {
+        let visible = self.visible_story_count();
+        if visible == 0 {
+            return false;
+        }
+        if story_key.is_some_and(|key| self.select_story_by_key(key)) {
+            return true;
+        }
+        self.selected = fallback.min(visible - 1);
+        self.needs_redraw = true;
+        false
+    }
+
     // ---- Article view ----
 
     /// Enters the article view for a story and resets its per-view state.
-    pub fn begin_article(&mut self, short_id: String, title: String) {
+    pub fn begin_article(&mut self, feed: Feed, short_id: String, title: String) {
         self.article_story_short_id = Some(short_id);
+        self.article_story_feed = Some(feed);
         self.article_title = title;
         self.article_loading = false;
         self.article_pending_url = None;
@@ -488,16 +569,17 @@ impl App {
     }
 
     #[must_use]
-    pub fn cached_article(&self, short_id: &str) -> Option<ArticleText> {
-        self.article_cache.get(short_id).cloned()
+    pub fn cached_article(&self, feed: Feed, short_id: &str) -> Option<ArticleText> {
+        self.article_cache.get(&story_key(feed, short_id)).cloned()
     }
 
-    pub fn cache_article(&mut self, short_id: String, article: ArticleText) {
-        if self.article_cache.contains_key(&short_id) {
-            self.article_cache_order.retain(|id| id != &short_id);
+    pub fn cache_article(&mut self, feed: Feed, short_id: String, article: ArticleText) {
+        let key = story_key(feed, &short_id);
+        if self.article_cache.contains_key(&key) {
+            self.article_cache_order.retain(|id| id != &key);
         }
-        self.article_cache.insert(short_id.clone(), article);
-        self.article_cache_order.push_back(short_id);
+        self.article_cache.insert(key.clone(), article);
+        self.article_cache_order.push_back(key);
 
         while self.article_cache_order.len() > ARTICLE_CACHE_CAPACITY {
             if let Some(evicted) = self.article_cache_order.pop_front() {
@@ -506,9 +588,10 @@ impl App {
         }
     }
 
-    pub fn invalidate_article_cache(&mut self, short_id: &str) {
-        self.article_cache.remove(short_id);
-        self.article_cache_order.retain(|id| id != short_id);
+    pub fn invalidate_article_cache(&mut self, feed: Feed, short_id: &str) {
+        let key = story_key(feed, short_id);
+        self.article_cache.remove(&key);
+        self.article_cache_order.retain(|id| id != &key);
     }
 
     /// Wraps the article text for the current viewport width (cached by
@@ -1003,15 +1086,19 @@ impl App {
     pub fn clear_comments_loading(&mut self) {
         self.comments_loading = false;
         self.pending_comment_story_id = None;
+        self.pending_comment_feed = None;
     }
 
     /// Records the story the comments pane belongs to. Returns true when the
     /// story changed, in which case per-story state (selection, scroll, search,
     /// collapses) is reset.
-    fn adopt_comments_story(&mut self, short_id: &str) -> bool {
-        if self.comment_story_id.as_deref() == Some(short_id) {
+    fn adopt_comments_story(&mut self, feed: Feed, short_id: &str) -> bool {
+        if self.comment_story_feed == Some(feed)
+            && self.comment_story_id.as_deref() == Some(short_id)
+        {
             return false;
         }
+        self.comment_story_feed = Some(feed);
         self.comment_story_id = Some(short_id.to_string());
         self.comment_selected = 0;
         self.comments_scroll = 0;
@@ -1021,10 +1108,16 @@ impl App {
         true
     }
 
-    pub fn begin_comments_loading(&mut self, story_short_id: String, loading_title: String) {
+    pub fn begin_comments_loading(
+        &mut self,
+        feed: Feed,
+        story_short_id: String,
+        loading_title: String,
+    ) {
         self.comments_loading = true;
         self.pending_comment_story_id = Some(story_short_id.clone());
-        self.adopt_comments_story(&story_short_id);
+        self.pending_comment_feed = Some(feed);
+        self.adopt_comments_story(feed, &story_short_id);
         self.story_detail_title = loading_title;
         self.comments.clear();
         self.clear_wrapped_comments();
@@ -1035,8 +1128,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    pub fn load_comments_detail(&mut self, short_id: &str, detail: StoryDetail) {
-        self.adopt_comments_story(short_id);
+    pub fn load_comments_detail(&mut self, feed: Feed, short_id: &str, detail: StoryDetail) {
+        self.adopt_comments_story(feed, short_id);
         self.story_detail_title = detail.title;
         self.comments = detail.comments;
         self.comment_selected = self
@@ -1051,8 +1144,8 @@ impl App {
         self.needs_redraw = true;
     }
 
-    pub fn load_comments_partial(&mut self, short_id: &str, detail: StoryDetail) {
-        self.adopt_comments_story(short_id);
+    pub fn load_comments_partial(&mut self, feed: Feed, short_id: &str, detail: StoryDetail) {
+        self.adopt_comments_story(feed, short_id);
         let previous_selected = self.comment_selected;
         self.story_detail_title = detail.title;
         self.comments = detail.comments;
@@ -1069,16 +1162,17 @@ impl App {
     }
 
     #[must_use]
-    pub fn cached_story_detail(&self, short_id: &str) -> Option<StoryDetail> {
-        self.comments_cache.get(short_id).cloned()
+    pub fn cached_story_detail(&self, feed: Feed, short_id: &str) -> Option<StoryDetail> {
+        self.comments_cache.get(&story_key(feed, short_id)).cloned()
     }
 
-    pub fn cache_story_detail(&mut self, short_id: String, detail: StoryDetail) {
-        if self.comments_cache.contains_key(&short_id) {
-            self.comments_cache_order.retain(|id| id != &short_id);
+    pub fn cache_story_detail(&mut self, feed: Feed, short_id: String, detail: StoryDetail) {
+        let key = story_key(feed, &short_id);
+        if self.comments_cache.contains_key(&key) {
+            self.comments_cache_order.retain(|id| id != &key);
         }
-        self.comments_cache.insert(short_id.clone(), detail);
-        self.comments_cache_order.push_back(short_id);
+        self.comments_cache.insert(key.clone(), detail);
+        self.comments_cache_order.push_back(key);
 
         while self.comments_cache_order.len() > COMMENTS_CACHE_CAPACITY {
             if let Some(evicted_id) = self.comments_cache_order.pop_front() {
@@ -1087,9 +1181,10 @@ impl App {
         }
     }
 
-    pub fn invalidate_story_cache(&mut self, short_id: &str) {
-        self.comments_cache.remove(short_id);
-        self.comments_cache_order.retain(|id| id != short_id);
+    pub fn invalidate_story_cache(&mut self, feed: Feed, short_id: &str) {
+        let key = story_key(feed, short_id);
+        self.comments_cache.remove(&key);
+        self.comments_cache_order.retain(|id| id != &key);
     }
 
     #[must_use]
@@ -1486,18 +1581,6 @@ fn comment_matches_query(comment: &Comment, query: &str) -> bool {
         || comment.commenting_user.to_lowercase().contains(query)
 }
 
-fn story_key(feed: Feed, short_id: &str) -> String {
-    // Key by provider, not feed: the same story legitimately appears in both
-    // Lobsters Hottest/Newest (and HN Top/New), and reading or saving it in
-    // one list must carry over to the other.
-    let source = match feed.source() {
-        Some(Source::Lobsters) => "lobsters",
-        Some(Source::HackerNews) => "hn",
-        None => "all",
-    };
-    format!("{source}:{short_id}")
-}
-
 fn same_story(a: &Story, b: &Story) -> bool {
     a.feed.source() == b.feed.source() && a.short_id == b.short_id
 }
@@ -1568,7 +1651,7 @@ fn wrap_comment_text(
 #[cfg(test)]
 mod tests {
     use super::{App, NavMode, UiMode, View};
-    use crate::api::{Comment, Feed, Story, StoryDetail};
+    use crate::api::{ArticleText, Comment, Feed, Story, StoryDetail};
 
     fn story(short_id: &str, feed: Feed, title: &str) -> Story {
         Story {
@@ -1605,6 +1688,7 @@ mod tests {
         for i in 0..26 {
             let id = format!("s{i}");
             app.cache_story_detail(
+                Feed::Hottest,
                 id,
                 StoryDetail {
                     title: "t".to_string(),
@@ -1614,10 +1698,10 @@ mod tests {
             );
         }
 
-        assert!(app.cached_story_detail("s0").is_none());
-        assert!(app.cached_story_detail("s1").is_none());
-        assert!(app.cached_story_detail("s2").is_some());
-        assert!(app.cached_story_detail("s25").is_some());
+        assert!(app.cached_story_detail(Feed::Hottest, "s0").is_none());
+        assert!(app.cached_story_detail(Feed::Hottest, "s1").is_none());
+        assert!(app.cached_story_detail(Feed::Hottest, "s2").is_some());
+        assert!(app.cached_story_detail(Feed::Hottest, "s25").is_some());
     }
 
     #[test]
@@ -1760,8 +1844,9 @@ mod tests {
     #[test]
     fn partial_comments_keep_loading_until_finalized() {
         let mut app = App::new();
-        app.begin_comments_loading("s1".to_string(), "story".to_string());
+        app.begin_comments_loading(Feed::Hottest, "s1".to_string(), "story".to_string());
         app.load_comments_partial(
+            Feed::Hottest,
             "s1",
             StoryDetail {
                 title: "story".to_string(),
@@ -1795,7 +1880,7 @@ mod tests {
         }];
         app.toggle_selected_comment_collapsed();
 
-        app.begin_comments_loading("s2".to_string(), "story".to_string());
+        app.begin_comments_loading(Feed::Hottest, "s2".to_string(), "story".to_string());
 
         assert!(!app.is_comment_collapsed(0));
     }
@@ -1803,8 +1888,9 @@ mod tests {
     #[test]
     fn partial_comments_preserve_selection_when_comments_grow() {
         let mut app = App::new();
-        app.begin_comments_loading("s1".to_string(), "story".to_string());
+        app.begin_comments_loading(Feed::Hottest, "s1".to_string(), "story".to_string());
         app.load_comments_partial(
+            Feed::Hottest,
             "s1",
             StoryDetail {
                 title: "story".to_string(),
@@ -1832,6 +1918,7 @@ mod tests {
         app.comment_selected = 1;
 
         app.load_comments_partial(
+            Feed::Hottest,
             "s1",
             StoryDetail {
                 title: "story".to_string(),
@@ -1994,7 +2081,7 @@ mod tests {
     #[test]
     fn article_view_loads_wraps_and_clamps_scrolling() {
         let mut app = App::new();
-        app.begin_article("s1".to_string(), "Story title".to_string());
+        app.begin_article(Feed::Hottest, "s1".to_string(), "Story title".to_string());
         assert_eq!(app.current_view(), View::Article);
         assert_eq!(app.mode_label(), "ARTICLE");
 
@@ -2026,7 +2113,7 @@ mod tests {
     #[test]
     fn article_search_finds_lines_and_wraps_around() {
         let mut app = App::new();
-        app.begin_article("s1".to_string(), "title".to_string());
+        app.begin_article(Feed::Hottest, "s1".to_string(), "title".to_string());
         app.load_article_text(
             "title".to_string(),
             "alpha alpha\n\nbeta\n\ngamma\n\nbeta again".to_string(),
@@ -2055,6 +2142,7 @@ mod tests {
         let mut app = App::new();
         for i in 0..10 {
             app.cache_article(
+                Feed::Hottest,
                 format!("s{i}"),
                 crate::api::ArticleText {
                     title: format!("t{i}"),
@@ -2062,16 +2150,16 @@ mod tests {
                 },
             );
         }
-        assert!(app.cached_article("s0").is_none());
-        assert!(app.cached_article("s1").is_none());
-        assert!(app.cached_article("s2").is_some());
-        assert!(app.cached_article("s9").is_some());
+        assert!(app.cached_article(Feed::Hottest, "s0").is_none());
+        assert!(app.cached_article(Feed::Hottest, "s1").is_none());
+        assert!(app.cached_article(Feed::Hottest, "s2").is_some());
+        assert!(app.cached_article(Feed::Hottest, "s9").is_some());
     }
 
     #[test]
     fn returning_to_list_drops_pending_article_load() {
         let mut app = App::new();
-        app.begin_article("s1".to_string(), "title".to_string());
+        app.begin_article(Feed::Hottest, "s1".to_string(), "title".to_string());
         app.begin_article_fetch("https://example.com/a".to_string());
         assert!(app.article_loading);
 
@@ -2079,5 +2167,155 @@ mod tests {
         assert_eq!(app.current_view(), View::List);
         assert!(!app.article_loading);
         assert!(app.article_pending_url.is_none());
+    }
+
+    fn detail_named(title: &str) -> StoryDetail {
+        StoryDetail {
+            title: title.to_string(),
+            url: "https://example.com".to_string(),
+            comments: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn comments_cache_keeps_sources_separate() {
+        let mut app = App::new();
+        app.cache_story_detail(Feed::Hottest, "1".to_string(), detail_named("lobsters"));
+        app.cache_story_detail(Feed::HnTop, "1".to_string(), detail_named("hn"));
+
+        assert_eq!(
+            app.cached_story_detail(Feed::Hottest, "1")
+                .map(|detail| detail.title),
+            Some("lobsters".to_string())
+        );
+        assert_eq!(
+            app.cached_story_detail(Feed::HnTop, "1")
+                .map(|detail| detail.title),
+            Some("hn".to_string())
+        );
+
+        app.invalidate_story_cache(Feed::Hottest, "1");
+        assert!(app.cached_story_detail(Feed::Hottest, "1").is_none());
+        assert!(app.cached_story_detail(Feed::HnTop, "1").is_some());
+    }
+
+    #[test]
+    fn article_cache_keeps_sources_separate() {
+        let mut app = App::new();
+        app.begin_article(Feed::HnTop, "1".to_string(), "title".to_string());
+        assert_eq!(app.article_story_feed, Some(Feed::HnTop));
+
+        app.cache_article(
+            Feed::Hottest,
+            "1".to_string(),
+            ArticleText {
+                title: "lobsters".to_string(),
+                text: "lobsters body".to_string(),
+            },
+        );
+        app.cache_article(
+            Feed::HnTop,
+            "1".to_string(),
+            ArticleText {
+                title: "hn".to_string(),
+                text: "hn body".to_string(),
+            },
+        );
+
+        assert_eq!(
+            app.cached_article(Feed::Hottest, "1")
+                .map(|article| article.title),
+            Some("lobsters".to_string())
+        );
+        assert_eq!(
+            app.cached_article(Feed::HnTop, "1")
+                .map(|article| article.title),
+            Some("hn".to_string())
+        );
+    }
+
+    #[test]
+    fn selection_identity_survives_unread_filter_and_bookmarks() {
+        let mut app = App::new();
+        app.stories = vec![
+            story("a", Feed::Hottest, "a"),
+            story("b", Feed::Hottest, "b"),
+            story("c", Feed::Hottest, "c"),
+        ];
+        app.selected = 1;
+        assert_eq!(app.feed_selected_story_key().as_deref(), Some("lobsters:b"));
+
+        assert!(app.select_story_by_key("lobsters:c"));
+        assert_eq!(app.selected, 2);
+
+        app.mark_story_read(Feed::Hottest, "c");
+        assert!(app.toggle_hide_read());
+        assert!(!app.select_story_by_key("lobsters:c"));
+        assert!(app.select_story_by_key("lobsters:a"));
+        assert_eq!(app.selected, 0);
+
+        app.hide_read = false;
+        app.selected = 1;
+        assert_eq!(app.toggle_selected_bookmark(), Some(true));
+        app.toggle_bookmarks_view();
+        assert_eq!(app.feed_selected_story_key().as_deref(), Some("lobsters:b"));
+    }
+
+    #[test]
+    fn restore_selection_prefers_story_key_then_index() {
+        let mut app = App::new();
+        app.stories = vec![
+            story("a", Feed::Hottest, "a"),
+            story("b", Feed::Hottest, "b"),
+            story("c", Feed::Hottest, "c"),
+        ];
+
+        assert!(app.restore_selection(Some("lobsters:c"), 0));
+        assert_eq!(app.selected, 2);
+
+        app.selected = 0;
+        assert!(!app.restore_selection(Some("lobsters:missing"), 2));
+        assert_eq!(app.selected, 2);
+
+        app.mark_story_read(Feed::Hottest, "c");
+        app.hide_read = true;
+        app.selected = 0;
+        assert!(!app.restore_selection(Some("lobsters:c"), 1));
+        assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn recent_story_keys_are_source_scoped_and_bounded() {
+        let mut app = App::new();
+        app.record_recent_story(Feed::Hottest, "1");
+        app.record_recent_story(Feed::HnTop, "1");
+        assert_eq!(
+            app.recent_story_keys,
+            vec!["hn:1".to_string(), "lobsters:1".to_string()]
+        );
+
+        app.record_recent_story(Feed::Hottest, "1");
+        assert_eq!(
+            app.recent_story_keys,
+            vec!["lobsters:1".to_string(), "hn:1".to_string()]
+        );
+
+        for index in 0..12 {
+            app.record_recent_story(Feed::Hottest, &format!("s{index}"));
+        }
+        assert_eq!(app.recent_story_keys.len(), 10);
+        assert_eq!(app.recent_story_keys[0], "lobsters:s11");
+    }
+
+    #[test]
+    fn comment_loading_tracks_source_alongside_id() {
+        let mut app = App::new();
+        app.begin_comments_loading(Feed::HnTop, "1".to_string(), "story".to_string());
+        assert_eq!(app.pending_comment_feed, Some(Feed::HnTop));
+        assert_eq!(app.pending_comment_story_id.as_deref(), Some("1"));
+
+        app.clear_comments_loading();
+        assert!(app.pending_comment_feed.is_none());
+        assert!(app.pending_comment_story_id.is_none());
     }
 }

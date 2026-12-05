@@ -39,12 +39,17 @@ bookmarks; persistence; and CI/release workflows.
   - non-color selected-row cue in comments (`▶` marker) in addition to highlight styling,
   - non-color read (`✓`) and bookmark (`★`) cues in the story list,
   - non-color source indicators (`[L]` / `[H]` / `[A]` in banner and `SRC:*` token in status),
+  - story metadata fits by Unicode display width so CJK/emoji titles stay aligned,
   - keymap discoverability cues shown in help text for alternate paths (for example `j/k` and paging keys like `pgup/pgdn`, `[`/`]`).
 - **Persistence**:
-  - selection, recent stories, read history (bounded), and bookmarks are persisted to `~/.config/pincer-cli/state.json`,
+  - selection is restored by source-scoped story key (visible index as fallback), and the unread filter is persisted so the selection keeps its meaning,
+  - read history (bounded), recent-story keys, and bookmarks are persisted to `~/.config/pincer-cli/state.json` via atomic writes plus a 5-second activity autosave,
   - startup defaults are configurable, including optional feed/page restore from persisted state.
 - **Reliability**:
-  - network timeouts and simple retry policy are applied for API requests.
+  - network timeouts and simple retry policy are applied for API requests,
+  - comment/article caches and in-flight matching are source-scoped,
+  - browser actions accept HTTP(S) URLs only,
+  - a terminal guard restores the screen on panic unwinding.
 - **Configurability**:
   - keymap/startup/performance/network/UI (including theme) options are supported via `~/.config/pincer-cli/config.json`,
   - environment variables override config file values.
@@ -116,4 +121,4 @@ Detailed design, invariants, and extension guidance:
 
 ## Dependencies
 
-`ratatui 0.30`, `crossterm 0.28`, `reqwest 0.12` (blocking, rustls-tls, json), `serde`/`serde_json`, `open 5`, `anyhow`, `textwrap 0.16`, and `dom_smoothie 0.20` (article readability extraction). Dev: `proptest 1`.
+`ratatui 0.30`, `crossterm 0.28`, `reqwest 0.12` (blocking, rustls-tls, json), `serde`/`serde_json`, `open 5`, `anyhow`, `textwrap 0.16`, `dom_smoothie 0.20` (article readability extraction), `unicode-width 0.2` (display-width layout), and `url 2` (browser URL validation). Dev: `proptest 1`.

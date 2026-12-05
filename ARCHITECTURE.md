@@ -209,8 +209,10 @@ sequenceDiagram
   Main->>Main: disable raw mode + leave alternate screen
 ```
 
-State is written on clean exit. A crash loses only the current session state
-(read history and bookmarks are as current as the last successful save).
+Session state is autosaved every 5 seconds while there is activity and again on
+exit. Writes go through a sibling temp file plus rename and fsync, so a crash
+cannot leave a truncated `state.json`; at worst the last few seconds of
+navigation are lost.
 
 ## 5. Concurrency model
 
@@ -443,6 +445,10 @@ this tag on load, which also migrates older cache files.
 - Read history is a bounded FIFO (2,000 entries) persisted in `state.json`.
 - `u` toggles the unread filter. The banner shows `UNREAD`, the status line shows
   an `[UNREAD]` badge, and the list renders `✓` + a dimmed title for read rows.
+  The filter state is persisted so selection indices keep their meaning across
+  restarts.
+- The selected story is persisted by source-scoped key, with the visible index
+  as a fallback for older state files or a story that is no longer present.
 - Bookmarks are never hidden by the filter: saving is an explicit signal that
   the story should remain reachable.
 
@@ -542,8 +548,8 @@ flowchart LR
 | Cache | Capacity | Lifetime | Notes |
 |---|---|---|---|
 | Story pages | 50 `(feed, page)` entries | 60 s fresh / 300 s stale | `CachedStories`; LRU-ish eviction. |
-| Story details (comments) | 24 entries | session | Keyed by `short_id`. |
-| Articles | 8 entries | session | Keyed by `short_id`; memory only. |
+| Story details (comments) | 24 entries | session | Keyed by `<source>:<short_id>`; disk-backed. |
+| Articles | 8 entries | session | Keyed by `<source>:<short_id>`; memory only. |
 | Wrapped comment lines | current story | invalidated by width/story | Incremental as comments grow. |
 | Wrapped article lines | current article | invalidated by width/article | Recomputed on width change. |
 
@@ -568,19 +574,23 @@ for a predictive prefetch.
 `~/.config/pincer-cli/cache/` stores:
 
 - `stories_<feed>_p<page>.json` — story pages,
-- `comments_<short_id>.json` — comment threads.
+- `comments_<source>_<short_id>.json` — comment threads.
 
 ```json
 // stories_hottest_p1.json (shape)
 { "stories": [ /* Story objects */ ] }
 
-// comments_abc123.json (shape)
+// comments_lobsters_abc123.json (shape)
 {
   "title": "Story title",
   "url": "https://example.com/story",
   "comments": [ /* Comment objects */ ]
 }
 ```
+
+Comment cache keys are source-level, so Hottest and Newest share one entry.
+Files written before this scheme (`comments_<short_id>.json`) are still read as
+a fallback.
 
 Writes are fire-and-forget on background threads (comments on final load even if
 the view was canceled). Disk reads are startup-oriented: page 1 of every concrete
@@ -741,12 +751,13 @@ High contrast overrides all themes with a black/white palette.
 ### List rendering
 
 Rows are title-first and metadata-fitted: comment count, tags, and submitter are
-added only if they fit the remaining width. The list intentionally has no score
-column — the selected story's score is shown in the status line. Source tokens
-(`[L]` / `[H]`) appear in the mixed feed and bookmarks view. Read and bookmark
-cues (`✓`, `★`) are rendered **only when they apply**, so unread/unbookmarked
-headlines start at the left edge instead of behind a reserved marker gutter.
-Selection uses reverse video.
+added only if they fit the remaining width. Fitting uses Unicode display width
+(not byte length), so CJK and emoji titles do not silently drop metadata or
+misalign. The list intentionally has no score column — the selected story's
+score is shown in the status line. Source tokens (`[L]` / `[H]`) appear in the
+mixed feed and bookmarks view. Read and bookmark cues (`✓`, `★`) are rendered
+**only when they apply**, so unread/unbookmarked headlines start at the left
+edge instead of behind a reserved marker gutter. Selection uses reverse video.
 
 ### Comments rendering
 
@@ -825,7 +836,7 @@ Navigation mode (`startup.nav_mode`) is config-file only: `paged` or `infinite`.
 | Path | Contents |
 |---|---|
 | `~/.config/pincer-cli/config.json` | User configuration. |
-| `~/.config/pincer-cli/state.json` | Feed, page, selection, recent story IDs, read history, bookmarks. |
+| `~/.config/pincer-cli/state.json` | Feed, page, selection identity, read filter, recent story keys, read history, bookmarks. |
 | `~/.config/pincer-cli/cache/` | Story-page and comment disk cache. |
 
 ```json
@@ -834,7 +845,9 @@ Navigation mode (`startup.nav_mode`) is config-file only: `paged` or `infinite`.
   "feed": "Hottest",
   "page": 1,
   "selected": 3,
-  "recent_story_ids": ["abc123", "41234567"],
+  "selected_story": "lobsters:abc123",
+  "hide_read": true,
+  "recent_story_keys": ["lobsters:abc123", "hn:41234567"],
   "read_stories": ["lobsters:abc123", "hn:41234567"],
   "bookmarks": [
     {
@@ -854,7 +867,8 @@ Navigation mode (`startup.nav_mode`) is config-file only: `paged` or `infinite`.
 ```
 
 Persisted fields use `#[serde(default)]` so older state files keep loading;
-unknown fields are ignored.
+unknown fields are ignored. State writes are atomic, and selection is restored
+by story key first, falling back to the saved visible index.
 
 ## 16. Error handling and recovery
 
@@ -866,6 +880,9 @@ unknown fields are ignored.
 | Comments fetch fails | Loading ends with an error status; the comments pane shows an empty state. |
 | Comments load canceled | Final result is cached; UI is untouched. |
 | Article fetch/extract fails | Article error view with `r` retry, `o` browser, `Esc` back. |
+| Worker thread panics | Scoped HN joins convert panics into item errors; the load continues with successful items and a terminal guard restores the screen on unwind. |
+| Browser URL is not HTTP(S) | Refused with a status message before the OS opener is invoked. |
+| State write fails | Status warning; the previous `state.json` remains intact because writes are atomic. |
 | Browser open fails | Error status message. |
 | Config parse fails | Warning status; built-in defaults are used. |
 | State parse fails | Warning status; session starts fresh. |
@@ -902,7 +919,8 @@ unknown fields are ignored.
 - Provider payloads are deserialized into typed structs; malformed JSON becomes a
   status error, not a panic.
 - No credentials, cookies, or authenticated actions are supported.
-- Browser actions pass URLs to the OS opener as arguments (no shell).
+- Browser actions validate that a URL is `http`/`https` before handing it to the
+  OS opener, so provider payloads cannot open local files or custom URI handlers.
 - Config, state, and cache live under `$HOME/.config/pincer-cli`.
 - The HTTP client is rebuilt when runtime timeouts change.
 
@@ -993,19 +1011,20 @@ Actions are pinned to immutable SHAs in both workflows.
 2. Loaders send data; only the main loop mutates `App`.
 3. `selected` indexes the visible list, not the raw list.
 4. Open comments/article always resolve through `current_story`.
-5. Story identity is `(source, short_id)`; feed is provenance, not identity.
+5. Story identity is `(source, short_id)`; feed is provenance, not identity. The
+   same key is used for read history, bookmarks, recent-story tracking, and
+   comment/article caches.
 6. Stale async results are dropped by request/pending IDs.
 7. Caches are bounded; TTLs decide fresh vs. revalidate vs. miss.
 8. Redraw only on input, explicit request, or an in-flight load.
 9. The renderer must not request redraws from inside `draw`.
 10. New persisted fields must remain backward compatible via serde defaults.
+11. Persisted state is written atomically; a failed write must not truncate the
+    previous copy.
+12. URLs opened externally are HTTP(S) only.
 
 ## 23. Known limitations and future work
 
-- **Comment/article caches are keyed by `short_id` only.** A Lobsters ID and an
-  HN ID that collide numerically could share a cache entry. Read/bookmark state
-  is source-keyed and unaffected. This is a rare edge case left as-is for
-  simplicity.
 - **The disk cache is startup-oriented and unbounded.** Only page 1 of concrete
   feeds and recent comments are read back; files accumulate until cleared.
 - **`All` mixes only Hottest + HN Top.** It is a rank interleave, not a unified
@@ -1015,7 +1034,8 @@ Actions are pinned to immutable SHAs in both workflows.
   paywalls and JavaScript-only content fall back to the browser.
 - **No mouse support.** The app is keyboard-first by design.
 - **HOME-based paths only.** Config/state/cache do not honor `XDG_*` overrides.
-- **State is saved on clean exit.** A crash loses the current session selection.
+- **Autosave is activity-driven.** A crash can lose the last few seconds of
+  navigation; the file itself is never left truncated.
 - **The article size cap is checked after download**, so a very large response
   can still consume memory before being rejected.
 - **Optional HTTP/3 dependencies remain in `Cargo.lock`.** `quinn` is not
@@ -1023,9 +1043,9 @@ Actions are pinned to immutable SHAs in both workflows.
 - **No live-network tests.** The suite is deterministic; provider behavior is
   verified manually.
 
-Possible follow-ups: source-scoped cache keys, configurable cache directories
-and pruning, URL deduplication in `All`, authenticated actions, mouse support,
-and fixture-driven extraction tests.
+Possible follow-ups: configurable cache directories and pruning, URL
+deduplication in `All`, authenticated actions, mouse support, and
+fixture-driven extraction tests.
 
 ## 24. Glossary
 

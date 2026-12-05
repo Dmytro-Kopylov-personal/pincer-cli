@@ -27,7 +27,7 @@ For internals — runtime loop, state machine, caching/prefetch, and concurrency
 - **Story feeds**: Lobsters (Hottest/Newest) + HN (Top/New), plus a unified **All** feed that interleaves both sources by rank; numbered feed tabs (`1`-`5`) and `Tab` cycling
 - **Navigation modes**: paged or infinite scroll (`m` toggles), with background prefetch and serve-while-revalidate caching
 - **Article reader**: press `a` to open the linked article as readable text inside the terminal — the page is fetched in a background thread and reduced to its readable body (readability extraction, cached; paywalled/JS-only sites show a recovery hint)
-- **Read tracking**: opening comments, the article, or the link/thread in a browser marks a story read (`✓` marker, dimmed title); `u` hides read stories; history persists across restarts
+- **Read tracking**: opening comments, the article, or the link/thread in a browser marks a story read (`✓` marker, dimmed title); `u` hides read stories; history and filter state persist across restarts
 - **Bookmarks**: `s` saves/unsaves the selected story and `B` opens the saved-stories view, persisted across restarts with enough metadata to browse offline
 - **Threaded comments** with readable indentation + wrapping
 - **Comment tools**: search (`/`), next match (`n`), collapse (`z`), high-score jump (`H`)
@@ -260,7 +260,7 @@ palette. Override at runtime with `PINCER_THEME=dark|light|ansi`.
 
 ## Data files
 
-- App state: `~/.config/pincer-cli/state.json` (feed/page/selection, recent stories, read history, bookmarks)
+- App state: `~/.config/pincer-cli/state.json` (feed/page, selection identity, read filter/history, recent stories, bookmarks)
 - Config: `~/.config/pincer-cli/config.json`
 - Cache: `~/.config/pincer-cli/cache/`
 
