@@ -722,65 +722,82 @@ flowchart TD
 
 ```mermaid
 flowchart TB
-  Banner["1 line: mode | nav | theme | contrast | source/view"]
-  Content["flexible: list / comments / article"]
-  Status["2 lines: score + status + context help/recovery"]
-  Banner --> Content --> Status
+  Header["List: 2 lines (feed tab bar + mode/theme ribbon)<br/>Comments/Article: 1 line compact banner"]
+  Content["flexible: rounded pane (list / comments / article) + slim scrollbar"]
+  Status["2 lines: semantic status/score + keycap help/recovery"]
+  Header --> Content --> Status
 ```
 
-The help overlay is a centered panel at 80 % × 70 %, rendered on top of the
-current view.
+The help overlay is a centered two-column rounded modal at 84 % × 78 %, rendered
+on top of the current view, displaying grouped keybindings alongside the active
+theme and list density.
 
 ### Themes
 
-`ui::Palette` is derived per frame from `App.theme` and `high_contrast`:
+`ui::Palette` is derived per frame from `App.theme` and `high_contrast`. Seven
+built-in themes are supported (`T` cycles them live):
 
-| Token | Dark | Light | ANSI (16-color) |
-|---|---|---|---|
-| Text | White | Black | terminal default |
-| Muted | Gray | DarkGray | DarkGray |
-| Accent | Cyan | Blue | Cyan |
-| Warning | Yellow | Magenta | Yellow |
-| Tag | Cyan | Blue | Cyan |
-| Selected row | truecolor dark | truecolor light | DarkGray |
-| Banner | DarkGray | light gray | DarkGray |
-| Overlay | truecolor dark | light gray | terminal default |
+| Theme | Style |
+|---|---|
+| `dark` (default) | Truecolor slate dark palette with cyan/coral/amber accents |
+| `pincer` | Signature warm crustacean palette (lobster coral + sunset amber) |
+| `catppuccin` | Catppuccin Mocha palette |
+| `tokyo-night` | Tokyo Night palette |
+| `gruvbox` | Gruvbox Dark palette |
+| `light` | Dark-on-light truecolor palette (`Color::Black` primary text) |
+| `ansi` | Strictly 16 ANSI colors (zero `Color::Rgb` values anywhere) |
 
-High contrast overrides all themes with a black/white palette.
+High contrast overrides all themes with a high-visibility palette.
 
 ### List rendering
 
-Rows are title-first and metadata-fitted: comment count, tags, and submitter are
-added only if they fit the remaining width. Fitting uses Unicode display width
-(not byte length), so CJK and emoji titles do not silently drop metadata or
-misalign. The list intentionally has no score column — the selected story's
-score is shown in the status line. Source tokens (`[L]` / `[H]`) appear in the
-mixed feed and bookmarks view. Read and bookmark cues (`✓`, `★`) are rendered
-**only when they apply**, so unread/unbookmarked headlines start at the left
-edge instead of behind a reserved marker gutter. Selection uses reverse video.
+Two density modes are supported (`v` toggles, persisted in `state.json`,
+configurable via `ui.density` / `PINCER_DENSITY`):
+
+- **Compact (default)**: One line per story, title-first and metadata-fitted by
+  Unicode display width (not byte length): comment count, heat-colored score
+  (`▲`), italic domain pill, deterministic tag colors, and submitter. Source
+  tokens (`[L]` / `[H]`) appear in the mixed feed and bookmarks view. Read and
+  bookmark cues (`✓`, `★`) are rendered **only when they apply**, so
+  unread/unbookmarked headlines start at the left edge without a reserved gutter.
+- **Cozy**: Two-line story cards with a left selection bar (`▎`), an aligned
+  heat-colored score column, italic domain on line 1, and dedicated tag pills,
+  comment count, and submitter on line 2.
+
+Selection uses a subtle theme background fill (`palette.selected_bg`) rather than
+reverse video so score, tag, and status colors remain legible on the active row.
 
 ### Comments rendering
 
-The pane is a flattened line buffer built from `CommentLayout` spans. It uses
-`Clear` before redrawing the visible window so stale rows cannot linger when
-scrolling back from the end. Selected rows get a background plus a `▶` marker;
-collapsed comments are summarized; a scrollbar tracks the pane whenever comments
-are present.
+The pane is a flattened line buffer built from `CommentLayout` spans inside a
+rounded frame. It uses `Clear` before redrawing the visible window so stale rows
+cannot linger when scrolling back from the end. Nested replies draw rainbow
+depth-colored vertical thread rails (`│`) down both headers and wrapped bodies
+while preserving the capped indent width. Comment headers show `▶` on the
+selected row, an `OP` pill when the commenter matches the story submitter, and
+heat-colored scores. Collapsed comments show `▸ [collapsed]` with descendant
+reply counts (`(+N replies)`). Body lines apply lightweight rich text styling
+(`▎` blockquotes, `` `inline code` ``, underlined `http(s)` URLs, and active
+search highlights). While progressive HN loading is in flight, the top-right
+border shows a live progress bar (`⠋ loaded/expected ████░░░░`).
 
 ### Article rendering
 
-The article pane draws wrapped lines with a scroll offset, an optional
-scrollbar, highlighted search matches, and dedicated loading/error states.
-`draw_article` also updates the wrap cache and viewport size used by input
-handling.
+The article pane wraps text to a comfortable reading column (capped at 86
+columns and horizontally centered on wide terminals), displays domain and
+estimated reading time (`~N min read`) in the top-right border, and renders a
+reading progress bar (`████░░░░ 48%`) in the bottom-right border. Body lines
+share the rich-text quote/code/link/search renderer. `draw_article` also updates
+the wrap cache and viewport size used by input handling.
 
 ### Status and help
 
-The status line shows the selected story's score, status text, a state prefix
-(`[INFO]`/`[LOADING]`/`[ERROR]`), a source token (`SRC:L`, `SRC:H`, `SRC:A`,
-`SRC:*` for bookmarks), and badges (`[UNREAD]`, `[SAVED]`), plus profiling
-telemetry when enabled. The second line combines context keys with a recovery
-hint. The help overlay lists the active bindings and theme values.
+The status line renders semantic colored badges (`[INFO]`/`[LOADING]`/`[ERROR]`),
+source tokens (`SRC:L`, `SRC:H`, `SRC:A`, `SRC:*`), active filter badges
+(`[UNREAD]`, `[SAVED]`), a braille spinner, the selected story's heat-colored
+score, status text, and optional profiling telemetry. The second line renders
+bold accented keycaps with muted descriptions and recovery hints (or a
+highlighted `SEARCH:` prompt during search input).
 
 ## 14. Search
 
@@ -819,7 +836,8 @@ Environment overrides:
 | `PINCER_STARTUP_PAGE` | Initial page |
 | `PINCER_STARTUP_RESTORE_FEED_PAGE` | Restore saved feed/page |
 | `PINCER_HIGH_CONTRAST` | High-contrast palette |
-| `PINCER_THEME` | `dark` / `light` / `ansi` |
+| `PINCER_THEME` | `dark` / `pincer` / `catppuccin` / `tokyo-night` / `gruvbox` / `light` / `ansi` |
+| `PINCER_DENSITY` | `compact` / `cozy` |
 | `PINCER_PREFETCH_MAX_PAGES` | Background page budget |
 | `PINCER_HN_PROGRESSIVE_INITIAL_COMMENTS` | First progressive chunk |
 | `PINCER_HN_PROGRESSIVE_STEP_COMMENTS` | Later progressive chunks |
@@ -836,7 +854,7 @@ Navigation mode (`startup.nav_mode`) is config-file only: `paged` or `infinite`.
 | Path | Contents |
 |---|---|
 | `~/.config/pincer-cli/config.json` | User configuration. |
-| `~/.config/pincer-cli/state.json` | Feed, page, selection identity, read filter, recent story keys, read history, bookmarks. |
+| `~/.config/pincer-cli/state.json` | Feed, page, selection identity, read filter, recent story keys, read history, bookmarks, list density. |
 | `~/.config/pincer-cli/cache/` | Story-page and comment disk cache. |
 
 ```json
@@ -862,7 +880,8 @@ Navigation mode (`startup.nav_mode`) is config-file only: `paged` or `infinite`.
       "description_plain": "",
       "feed": "Hottest"
     }
-  ]
+  ],
+  "list_density": "compact"
 }
 ```
 
@@ -937,6 +956,7 @@ by story key first, falling back to the saved visible index.
 | `read_bookmarks_themes` | Markers, unread filter, bookmarks view, All feed, theme colors. |
 | `ui_highlight` | Comment selection/highlight rendering. |
 | `ux_behavior` | Feed switching, search, navigation behavior. |
+| `visual_flare` | Feed tabs, cozy cards, thread rails, OP badge, rich text, centered article, all 7 themes & ANSI-16 safety. |
 
 Unit tests live beside the code (feed URLs, All-feed merging, article extraction,
 state transitions, cache eviction, persistence round-trips, theme/config parsing,

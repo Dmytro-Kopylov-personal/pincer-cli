@@ -1,4 +1,5 @@
 use crate::api::{Feed, Story};
+use crate::config::ListDensity;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -28,6 +29,9 @@ pub struct PersistedState {
     /// bookmarks view without a network request.
     #[serde(default)]
     pub bookmarks: Vec<Story>,
+    /// Visual density for the story list view (`compact` or `cozy`).
+    #[serde(default)]
+    pub list_density: ListDensity,
 }
 
 pub fn load_state() -> anyhow::Result<Option<PersistedState>> {
@@ -89,6 +93,7 @@ fn state_file_path() -> anyhow::Result<PathBuf> {
 mod tests {
     use super::{write_atomic, PersistedState};
     use crate::api::{Feed, Story};
+    use crate::config::ListDensity;
     use std::fs;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -140,6 +145,7 @@ mod tests {
             recent_story_keys: vec!["hn:41234567".to_string()],
             read_stories: vec!["hn:123".to_string()],
             bookmarks: vec![saved_story()],
+            list_density: ListDensity::Cozy,
         };
         let json = serde_json::to_string(&state).unwrap();
         let parsed: PersistedState = serde_json::from_str(&json).unwrap();

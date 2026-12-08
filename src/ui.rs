@@ -1,12 +1,12 @@
-use crate::api::Source;
+use crate::api::{Feed, Source, TAB_FEEDS};
 use crate::app::{App, NavMode, View};
-use crate::config::Theme;
+use crate::config::{ListDensity, Theme};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
-        Block, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
+        Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
         ScrollbarOrientation, ScrollbarState,
     },
     Frame,
@@ -14,29 +14,46 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 const MAX_THREAD_INDENT_LEVEL: usize = 6;
+const MAX_ARTICLE_READ_WIDTH: usize = 86;
 
-const DEPTH_INDENTS: [&str; 7] = [
-    "",
+const BODY_INDENTS: [&str; 7] = [
     "  ",
     "    ",
     "      ",
     "        ",
     "          ",
     "            ",
+    "              ",
 ];
 
 struct Palette {
     text: Color,
     muted: Color,
+    border: Color,
     accent: Color,
     warning: Color,
-    tag: Color,
+    hot: Color,
+    success: Color,
+    saved: Color,
+    link: Color,
+    quote: Color,
+    code_fg: Color,
+    code_bg: Color,
     selected_bg: Color,
+    selected_bar: Color,
     selected_user_fg: Color,
     selected_user_bg: Color,
+    op_fg: Color,
+    op_bg: Color,
     banner_bg: Color,
     banner_fg: Color,
+    ribbon_bg: Color,
+    ribbon_fg: Color,
+    chip_fg: Color,
     overlay_bg: Color,
+    keycap_fg: Color,
+    rails: [Color; 5],
+    tag_colors: [Color; 5],
 }
 
 impl Palette {
@@ -45,85 +62,430 @@ impl Palette {
             return Self {
                 text: Color::White,
                 muted: Color::Gray,
+                border: Color::White,
                 accent: Color::Cyan,
                 warning: Color::Yellow,
-                tag: Color::LightCyan,
+                hot: Color::LightRed,
+                success: Color::LightGreen,
+                saved: Color::LightMagenta,
+                link: Color::LightCyan,
+                quote: Color::LightYellow,
+                code_fg: Color::Black,
+                code_bg: Color::White,
                 selected_bg: Color::Blue,
+                selected_bar: Color::Yellow,
                 selected_user_fg: Color::Black,
                 selected_user_bg: Color::White,
+                op_fg: Color::Black,
+                op_bg: Color::LightCyan,
                 banner_bg: Color::White,
                 banner_fg: Color::Black,
+                ribbon_bg: Color::Black,
+                ribbon_fg: Color::White,
+                chip_fg: Color::White,
                 overlay_bg: Color::Black,
+                keycap_fg: Color::Yellow,
+                rails: [
+                    Color::LightCyan,
+                    Color::Yellow,
+                    Color::LightMagenta,
+                    Color::LightGreen,
+                    Color::White,
+                ],
+                tag_colors: [
+                    Color::LightCyan,
+                    Color::Yellow,
+                    Color::LightGreen,
+                    Color::LightMagenta,
+                    Color::White,
+                ],
             };
         }
         match app.theme {
             Theme::Dark => Self {
-                text: Color::White,
-                muted: Color::Gray,
-                accent: Color::Cyan,
-                warning: Color::Yellow,
-                tag: Color::Cyan,
-                selected_bg: Color::Rgb(40, 40, 40),
-                selected_user_fg: Color::Black,
-                selected_user_bg: Color::Yellow,
-                banner_bg: Color::DarkGray,
-                banner_fg: Color::White,
-                overlay_bg: Color::Rgb(17, 21, 28),
+                text: Color::Rgb(236, 240, 248),
+                muted: Color::Rgb(138, 150, 170),
+                border: Color::Rgb(74, 84, 104),
+                accent: Color::Rgb(94, 214, 236),
+                warning: Color::Rgb(245, 194, 107),
+                hot: Color::Rgb(244, 114, 100),
+                success: Color::Rgb(110, 212, 154),
+                saved: Color::Rgb(203, 152, 247),
+                link: Color::Rgb(126, 188, 255),
+                quote: Color::Rgb(154, 178, 206),
+                code_fg: Color::Rgb(245, 194, 107),
+                code_bg: Color::Rgb(34, 40, 54),
+                selected_bg: Color::Rgb(42, 49, 64),
+                selected_bar: Color::Rgb(94, 214, 236),
+                selected_user_fg: Color::Rgb(18, 22, 31),
+                selected_user_bg: Color::Rgb(245, 194, 107),
+                op_fg: Color::Rgb(18, 22, 31),
+                op_bg: Color::Rgb(244, 114, 100),
+                banner_bg: Color::Rgb(26, 31, 43),
+                banner_fg: Color::Rgb(236, 240, 248),
+                ribbon_bg: Color::Rgb(33, 39, 53),
+                ribbon_fg: Color::Rgb(184, 196, 216),
+                chip_fg: Color::Rgb(18, 22, 31),
+                overlay_bg: Color::Rgb(19, 23, 33),
+                keycap_fg: Color::Rgb(236, 240, 248),
+                rails: [
+                    Color::Rgb(94, 214, 236),
+                    Color::Rgb(245, 194, 107),
+                    Color::Rgb(203, 152, 247),
+                    Color::Rgb(110, 212, 154),
+                    Color::Rgb(244, 114, 100),
+                ],
+                tag_colors: [
+                    Color::Rgb(94, 214, 236),
+                    Color::Rgb(166, 218, 149),
+                    Color::Rgb(203, 152, 247),
+                    Color::Rgb(245, 194, 107),
+                    Color::Rgb(138, 180, 248),
+                ],
+            },
+            Theme::Pincer => Self {
+                text: Color::Rgb(248, 239, 230),
+                muted: Color::Rgb(158, 144, 138),
+                border: Color::Rgb(96, 74, 72),
+                accent: Color::Rgb(240, 104, 82),
+                warning: Color::Rgb(247, 184, 92),
+                hot: Color::Rgb(255, 96, 74),
+                success: Color::Rgb(106, 206, 168),
+                saved: Color::Rgb(226, 148, 212),
+                link: Color::Rgb(138, 206, 235),
+                quote: Color::Rgb(210, 176, 156),
+                code_fg: Color::Rgb(255, 196, 128),
+                code_bg: Color::Rgb(48, 34, 34),
+                selected_bg: Color::Rgb(58, 39, 39),
+                selected_bar: Color::Rgb(240, 104, 82),
+                selected_user_fg: Color::Rgb(24, 16, 16),
+                selected_user_bg: Color::Rgb(247, 184, 92),
+                op_fg: Color::Rgb(24, 16, 16),
+                op_bg: Color::Rgb(240, 104, 82),
+                banner_bg: Color::Rgb(36, 24, 25),
+                banner_fg: Color::Rgb(248, 239, 230),
+                ribbon_bg: Color::Rgb(46, 31, 32),
+                ribbon_fg: Color::Rgb(214, 194, 184),
+                chip_fg: Color::Rgb(24, 16, 16),
+                overlay_bg: Color::Rgb(28, 19, 20),
+                keycap_fg: Color::Rgb(247, 184, 92),
+                rails: [
+                    Color::Rgb(240, 104, 82),
+                    Color::Rgb(247, 184, 92),
+                    Color::Rgb(106, 206, 168),
+                    Color::Rgb(138, 206, 235),
+                    Color::Rgb(226, 148, 212),
+                ],
+                tag_colors: [
+                    Color::Rgb(247, 184, 92),
+                    Color::Rgb(106, 206, 168),
+                    Color::Rgb(240, 134, 114),
+                    Color::Rgb(138, 206, 235),
+                    Color::Rgb(226, 148, 212),
+                ],
+            },
+            Theme::Catppuccin => Self {
+                text: Color::Rgb(205, 214, 244),
+                muted: Color::Rgb(147, 153, 178),
+                border: Color::Rgb(88, 91, 112),
+                accent: Color::Rgb(137, 220, 235),
+                warning: Color::Rgb(249, 226, 175),
+                hot: Color::Rgb(243, 139, 168),
+                success: Color::Rgb(166, 227, 161),
+                saved: Color::Rgb(203, 166, 247),
+                link: Color::Rgb(137, 180, 250),
+                quote: Color::Rgb(180, 190, 254),
+                code_fg: Color::Rgb(250, 179, 135),
+                code_bg: Color::Rgb(49, 50, 68),
+                selected_bg: Color::Rgb(49, 50, 68),
+                selected_bar: Color::Rgb(203, 166, 247),
+                selected_user_fg: Color::Rgb(24, 24, 37),
+                selected_user_bg: Color::Rgb(249, 226, 175),
+                op_fg: Color::Rgb(24, 24, 37),
+                op_bg: Color::Rgb(243, 139, 168),
+                banner_bg: Color::Rgb(24, 24, 37),
+                banner_fg: Color::Rgb(205, 214, 244),
+                ribbon_bg: Color::Rgb(30, 30, 46),
+                ribbon_fg: Color::Rgb(186, 194, 222),
+                chip_fg: Color::Rgb(24, 24, 37),
+                overlay_bg: Color::Rgb(24, 24, 37),
+                keycap_fg: Color::Rgb(203, 166, 247),
+                rails: [
+                    Color::Rgb(137, 220, 235),
+                    Color::Rgb(249, 226, 175),
+                    Color::Rgb(203, 166, 247),
+                    Color::Rgb(166, 227, 161),
+                    Color::Rgb(243, 139, 168),
+                ],
+                tag_colors: [
+                    Color::Rgb(148, 226, 213),
+                    Color::Rgb(203, 166, 247),
+                    Color::Rgb(250, 179, 135),
+                    Color::Rgb(137, 180, 250),
+                    Color::Rgb(166, 227, 161),
+                ],
+            },
+            Theme::TokyoNight => Self {
+                text: Color::Rgb(192, 202, 245),
+                muted: Color::Rgb(115, 122, 162),
+                border: Color::Rgb(65, 72, 104),
+                accent: Color::Rgb(125, 207, 255),
+                warning: Color::Rgb(224, 175, 104),
+                hot: Color::Rgb(247, 118, 142),
+                success: Color::Rgb(158, 206, 106),
+                saved: Color::Rgb(187, 154, 247),
+                link: Color::Rgb(122, 162, 247),
+                quote: Color::Rgb(154, 165, 206),
+                code_fg: Color::Rgb(255, 158, 100),
+                code_bg: Color::Rgb(36, 40, 59),
+                selected_bg: Color::Rgb(40, 52, 87),
+                selected_bar: Color::Rgb(125, 207, 255),
+                selected_user_fg: Color::Rgb(26, 27, 38),
+                selected_user_bg: Color::Rgb(224, 175, 104),
+                op_fg: Color::Rgb(26, 27, 38),
+                op_bg: Color::Rgb(247, 118, 142),
+                banner_bg: Color::Rgb(26, 27, 38),
+                banner_fg: Color::Rgb(192, 202, 245),
+                ribbon_bg: Color::Rgb(31, 35, 53),
+                ribbon_fg: Color::Rgb(169, 177, 214),
+                chip_fg: Color::Rgb(26, 27, 38),
+                overlay_bg: Color::Rgb(22, 22, 30),
+                keycap_fg: Color::Rgb(125, 207, 255),
+                rails: [
+                    Color::Rgb(125, 207, 255),
+                    Color::Rgb(224, 175, 104),
+                    Color::Rgb(187, 154, 247),
+                    Color::Rgb(158, 206, 106),
+                    Color::Rgb(247, 118, 142),
+                ],
+                tag_colors: [
+                    Color::Rgb(115, 218, 202),
+                    Color::Rgb(187, 154, 247),
+                    Color::Rgb(255, 158, 100),
+                    Color::Rgb(122, 162, 247),
+                    Color::Rgb(158, 206, 106),
+                ],
+            },
+            Theme::Gruvbox => Self {
+                text: Color::Rgb(235, 219, 178),
+                muted: Color::Rgb(168, 153, 132),
+                border: Color::Rgb(102, 92, 84),
+                accent: Color::Rgb(142, 192, 124),
+                warning: Color::Rgb(250, 189, 47),
+                hot: Color::Rgb(254, 128, 25),
+                success: Color::Rgb(184, 187, 38),
+                saved: Color::Rgb(211, 134, 155),
+                link: Color::Rgb(131, 165, 152),
+                quote: Color::Rgb(189, 174, 147),
+                code_fg: Color::Rgb(254, 128, 25),
+                code_bg: Color::Rgb(60, 56, 54),
+                selected_bg: Color::Rgb(60, 56, 54),
+                selected_bar: Color::Rgb(250, 189, 47),
+                selected_user_fg: Color::Rgb(40, 40, 40),
+                selected_user_bg: Color::Rgb(250, 189, 47),
+                op_fg: Color::Rgb(40, 40, 40),
+                op_bg: Color::Rgb(254, 128, 25),
+                banner_bg: Color::Rgb(40, 40, 40),
+                banner_fg: Color::Rgb(235, 219, 178),
+                ribbon_bg: Color::Rgb(50, 48, 47),
+                ribbon_fg: Color::Rgb(213, 196, 161),
+                chip_fg: Color::Rgb(40, 40, 40),
+                overlay_bg: Color::Rgb(29, 32, 33),
+                keycap_fg: Color::Rgb(250, 189, 47),
+                rails: [
+                    Color::Rgb(131, 165, 152),
+                    Color::Rgb(250, 189, 47),
+                    Color::Rgb(211, 134, 155),
+                    Color::Rgb(184, 187, 38),
+                    Color::Rgb(254, 128, 25),
+                ],
+                tag_colors: [
+                    Color::Rgb(131, 165, 152),
+                    Color::Rgb(250, 189, 47),
+                    Color::Rgb(184, 187, 38),
+                    Color::Rgb(211, 134, 155),
+                    Color::Rgb(254, 128, 25),
+                ],
             },
             Theme::Light => Self {
                 text: Color::Black,
-                muted: Color::DarkGray,
-                accent: Color::Blue,
-                warning: Color::Magenta,
-                tag: Color::Blue,
-                selected_bg: Color::Rgb(214, 214, 214),
+                muted: Color::Rgb(96, 104, 120),
+                border: Color::Rgb(166, 176, 192),
+                accent: Color::Rgb(24, 100, 192),
+                warning: Color::Rgb(176, 102, 10),
+                hot: Color::Rgb(196, 48, 56),
+                success: Color::Rgb(24, 132, 72),
+                saved: Color::Rgb(136, 57, 200),
+                link: Color::Rgb(18, 92, 186),
+                quote: Color::Rgb(78, 92, 114),
+                code_fg: Color::Rgb(168, 44, 52),
+                code_bg: Color::Rgb(234, 238, 245),
+                selected_bg: Color::Rgb(218, 228, 244),
+                selected_bar: Color::Rgb(24, 100, 192),
                 selected_user_fg: Color::Black,
-                selected_user_bg: Color::Yellow,
-                banner_bg: Color::Rgb(222, 222, 222),
+                selected_user_bg: Color::Rgb(248, 208, 96),
+                op_fg: Color::White,
+                op_bg: Color::Rgb(196, 48, 56),
+                banner_bg: Color::Rgb(226, 232, 240),
                 banner_fg: Color::Black,
-                overlay_bg: Color::Rgb(245, 245, 245),
+                ribbon_bg: Color::Rgb(236, 240, 246),
+                ribbon_fg: Color::Rgb(54, 62, 78),
+                chip_fg: Color::White,
+                overlay_bg: Color::Rgb(246, 248, 251),
+                keycap_fg: Color::Rgb(24, 100, 192),
+                rails: [
+                    Color::Rgb(24, 100, 192),
+                    Color::Rgb(176, 102, 10),
+                    Color::Rgb(136, 57, 200),
+                    Color::Rgb(24, 132, 72),
+                    Color::Rgb(196, 48, 56),
+                ],
+                tag_colors: [
+                    Color::Rgb(24, 100, 192),
+                    Color::Rgb(24, 132, 72),
+                    Color::Rgb(136, 57, 200),
+                    Color::Rgb(176, 102, 10),
+                    Color::Rgb(196, 48, 56),
+                ],
             },
             // Strictly the 16 ANSI colors: no truecolor RGB values, so the
             // scheme follows the terminal's own palette.
             Theme::Ansi => Self {
                 text: Color::Reset,
                 muted: Color::DarkGray,
+                border: Color::DarkGray,
                 accent: Color::Cyan,
                 warning: Color::Yellow,
-                tag: Color::Cyan,
+                hot: Color::Red,
+                success: Color::Green,
+                saved: Color::Magenta,
+                link: Color::Blue,
+                quote: Color::DarkGray,
+                code_fg: Color::Yellow,
+                code_bg: Color::Black,
                 selected_bg: Color::DarkGray,
+                selected_bar: Color::Cyan,
                 selected_user_fg: Color::Black,
                 selected_user_bg: Color::Yellow,
+                op_fg: Color::Black,
+                op_bg: Color::Red,
                 banner_bg: Color::DarkGray,
                 banner_fg: Color::White,
+                ribbon_bg: Color::Reset,
+                ribbon_fg: Color::Gray,
+                chip_fg: Color::Black,
                 overlay_bg: Color::Reset,
+                keycap_fg: Color::Cyan,
+                rails: [
+                    Color::Cyan,
+                    Color::Yellow,
+                    Color::Magenta,
+                    Color::Green,
+                    Color::Blue,
+                ],
+                tag_colors: [
+                    Color::Cyan,
+                    Color::Green,
+                    Color::Magenta,
+                    Color::Yellow,
+                    Color::Blue,
+                ],
             },
+        }
+    }
+
+    fn rail_color(&self, depth_index: usize) -> Color {
+        self.rails[depth_index % self.rails.len()]
+    }
+
+    fn tag_color(&self, tag: &str) -> Color {
+        let hash = tag.bytes().fold(0usize, |acc, b| {
+            acc.wrapping_mul(31).wrapping_add(b as usize)
+        });
+        self.tag_colors[hash % self.tag_colors.len()]
+    }
+
+    fn source_color(&self, source: Option<Source>, bookmarks_view: bool) -> Color {
+        if bookmarks_view {
+            self.saved
+        } else {
+            match source {
+                Some(Source::Lobsters) => self.hot,
+                Some(Source::HackerNews) => self.warning,
+                None => self.success,
+            }
+        }
+    }
+
+    fn score_style(&self, score: i32) -> Style {
+        if score >= 100 {
+            Style::default().fg(self.hot).add_modifier(Modifier::BOLD)
+        } else if score >= 30 {
+            Style::default()
+                .fg(self.warning)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(self.muted)
         }
     }
 }
 
 /// Chip styling that stays legible on the banner background in every theme.
-fn chip_style(app: &App, background: Color) -> Style {
+fn chip_style(app: &App, palette: &Palette, background: Color) -> Style {
     if app.high_contrast {
-        Style::default().fg(Color::White).bg(Color::Black)
+        Style::default()
+            .fg(Color::White)
+            .bg(Color::Black)
+            .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().fg(Color::Black).bg(background)
+        Style::default()
+            .fg(palette.chip_fg)
+            .bg(background)
+            .add_modifier(Modifier::BOLD)
     }
+}
+
+fn rounded_block<'a>(palette: &Palette) -> Block<'a> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(palette.border))
+}
+
+fn story_domain(raw_url: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw_url).ok()?;
+    let host = parsed.host_str()?;
+    let clean = host.strip_prefix("www.").unwrap_or(host);
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+fn progress_bar_string(current: usize, total: usize, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let filled = (current.min(total) * width).checked_div(total).unwrap_or(0);
+    let empty = width.saturating_sub(filled);
+    format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let palette = Palette::from_app(app);
     let size = f.area();
+    let header_height = if matches!(app.current_view(), View::List) && size.height >= 12 {
+        2
+    } else {
+        1
+    };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
+            Constraint::Length(header_height),
             Constraint::Min(1),
             Constraint::Length(2),
         ])
         .split(size);
 
-    draw_mode_banner(f, app, chunks[0], &palette);
+    draw_header(f, app, chunks[0], &palette);
     match app.current_view() {
         View::List => draw_list(f, app, chunks[1], &palette),
         View::Comments => draw_comments(f, app, chunks[1], &palette),
@@ -132,31 +494,280 @@ pub fn draw(f: &mut Frame, app: &mut App) {
 
     draw_status(f, app, chunks[2], &palette);
     if app.is_help_visible() {
-        draw_help_overlay(f, &palette);
+        draw_help_overlay(f, app, &palette);
     }
 }
 
-fn draw_mode_banner(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
+fn draw_header(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
+    if area.height >= 2 {
+        let rows = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(1), Constraint::Length(1)])
+            .split(area);
+        draw_tab_bar(f, app, rows[0], palette);
+        draw_mode_ribbon(f, app, rows[1], palette);
+    } else {
+        draw_compact_banner(f, app, area, palette);
+    }
+}
+
+fn source_chip_parts(app: &App, palette: &Palette) -> (&'static str, Color) {
+    if app.bookmarks_view {
+        (" [S] SAVED ", palette.saved)
+    } else {
+        match app.feed.source() {
+            Some(Source::Lobsters) => (" [L] LOBSTERS ", palette.hot),
+            Some(Source::HackerNews) => (" [H] HN ", palette.warning),
+            None => (" [A] ALL ", palette.success),
+        }
+    }
+}
+
+fn short_tab_label(feed: Feed, wide: bool) -> &'static str {
+    if wide {
+        match feed {
+            Feed::All => "All",
+            Feed::Hottest => "Lobsters Hot",
+            Feed::Newest => "Lobsters New",
+            Feed::HnTop => "HN Top",
+            Feed::HnNew => "HN New",
+        }
+    } else {
+        match feed {
+            Feed::All => "All",
+            Feed::Hottest => "Hot",
+            Feed::Newest => "New",
+            Feed::HnTop => "HN",
+            Feed::HnNew => "HN+",
+        }
+    }
+}
+
+fn draw_tab_bar(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
+    let base_style = Style::default().fg(palette.banner_fg).bg(palette.banner_bg);
+    let (chip_label, chip_bg) = source_chip_parts(app, palette);
+    let chip_width = chip_label.width();
+    let total_width = area.width as usize;
+    let wide_tabs = total_width >= 106;
+
+    let mut left_spans: Vec<Span> = Vec::new();
+    let mut left_width = 0usize;
+
+    let brand = " >< pincer ";
+    if total_width >= 60 {
+        left_spans.push(Span::styled(
+            brand,
+            Style::default()
+                .fg(palette.chip_fg)
+                .bg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        left_spans.push(Span::styled(" ", base_style));
+        left_width += brand.width() + 1;
+    }
+
+    let tab_budget = total_width.saturating_sub(chip_width + 1);
+    for (i, feed) in TAB_FEEDS.iter().enumerate() {
+        let active = !app.bookmarks_view && app.feed == *feed;
+        let num = format!("{}", i + 1);
+        let name = short_tab_label(*feed, wide_tabs);
+        let item_width = 1 + num.width() + 1 + name.width() + 2;
+        if left_width + item_width > tab_budget {
+            break;
+        }
+        if active {
+            let tab_bg = palette.source_color(feed.source(), false);
+            let active_style = chip_style(app, palette, tab_bg);
+            left_spans.push(Span::styled(format!(" {num} {name} "), active_style));
+        } else {
+            left_spans.push(Span::styled(
+                format!(" {num}"),
+                Style::default()
+                    .fg(palette.accent)
+                    .bg(palette.banner_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left_spans.push(Span::styled(
+                format!(" {name} "),
+                Style::default().fg(palette.muted).bg(palette.banner_bg),
+            ));
+        }
+        left_spans.push(Span::styled(" ", base_style));
+        left_width += item_width;
+    }
+
+    let saved_tab_width = if app.bookmarks.is_empty() { 9 } else { 12 };
+    if left_width + saved_tab_width <= tab_budget {
+        let saved_label = if app.bookmarks.is_empty() {
+            " Saved ".to_string()
+        } else {
+            format!(" Saved({}) ", app.bookmarks.len())
+        };
+        if app.bookmarks_view {
+            let style = chip_style(app, palette, palette.saved);
+            left_spans.push(Span::styled(format!(" B{saved_label}"), style));
+        } else {
+            left_spans.push(Span::styled(
+                " B",
+                Style::default()
+                    .fg(palette.saved)
+                    .bg(palette.banner_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            left_spans.push(Span::styled(
+                saved_label,
+                Style::default().fg(palette.muted).bg(palette.banner_bg),
+            ));
+        }
+        left_width += 2 + if app.bookmarks.is_empty() {
+            7
+        } else {
+            format!(" Saved({}) ", app.bookmarks.len()).width()
+        };
+    }
+
+    let pad = total_width.saturating_sub(left_width + chip_width);
+    if pad > 0 {
+        left_spans.push(Span::styled(" ".repeat(pad), base_style));
+    }
+    left_spans.push(Span::styled(chip_label, chip_style(app, palette, chip_bg)));
+
+    let bar = Paragraph::new(Line::from(left_spans)).style(base_style);
+    f.render_widget(bar, area);
+}
+
+fn draw_mode_ribbon(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
+    let base = Style::default().fg(palette.ribbon_fg).bg(palette.ribbon_bg);
+    let sep = Span::styled(
+        " · ",
+        Style::default().fg(palette.border).bg(palette.ribbon_bg),
+    );
+    let mut spans = vec![
+        Span::styled(
+            format!(" MODE {}", app.mode_label()),
+            Style::default()
+                .fg(palette.accent)
+                .bg(palette.ribbon_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        sep.clone(),
+        Span::styled(
+            app.nav_mode.as_str().to_uppercase(),
+            Style::default()
+                .fg(if app.nav_mode == NavMode::Infinite {
+                    palette.success
+                } else {
+                    palette.ribbon_fg
+                })
+                .bg(palette.ribbon_bg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        sep.clone(),
+        Span::styled(
+            app.list_density.as_str().to_uppercase(),
+            Style::default().fg(palette.ribbon_fg).bg(palette.ribbon_bg),
+        ),
+        sep.clone(),
+        Span::styled(
+            format!("THEME {}", app.theme.as_str().to_uppercase()),
+            Style::default().fg(palette.warning).bg(palette.ribbon_bg),
+        ),
+    ];
+
+    if app.hide_read {
+        spans.push(sep.clone());
+        spans.push(Span::styled(
+            "UNREAD",
+            Style::default()
+                .fg(palette.success)
+                .bg(palette.ribbon_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if app.high_contrast {
+        spans.push(sep);
+        spans.push(Span::styled(
+            "CONTRAST HIGH",
+            Style::default()
+                .fg(palette.warning)
+                .bg(palette.ribbon_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    let ribbon = Paragraph::new(Line::from(spans)).style(base);
+    f.render_widget(ribbon, area);
+}
+
+fn draw_compact_banner(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
     let base_style = Style::default()
         .fg(palette.banner_fg)
         .bg(palette.banner_bg)
         .add_modifier(Modifier::BOLD);
-    let (chip_label, chip_background, chip_prefix) = if app.bookmarks_view {
-        (" [S] SAVED ", Color::Magenta, " VIEW ")
-    } else {
-        match app.feed.source() {
-            Some(Source::Lobsters) => (" [L] LOBSTERS ", Color::Cyan, " SOURCE "),
-            Some(Source::HackerNews) => (" [H] HN ", Color::Yellow, " SOURCE "),
-            None => (" [A] ALL ", Color::Green, " SOURCE "),
+    let (chip_label, chip_bg) = source_chip_parts(app, palette);
+    let total_width = area.width as usize;
+
+    let mut spans: Vec<Span> = Vec::new();
+    let mut used = 0usize;
+
+    if total_width >= 76 {
+        let brand = " >< pincer ";
+        spans.push(Span::styled(
+            brand,
+            Style::default()
+                .fg(palette.chip_fg)
+                .bg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        used += brand.width();
+    }
+
+    let mode_text = format!(" MODE {} ", app.mode_label());
+    spans.push(Span::styled(mode_text.clone(), base_style));
+    used += mode_text.width();
+
+    let chip_width = chip_label.width();
+    let mut push_segment = |text: String, style: Style| {
+        if used + text.width() + chip_width <= total_width {
+            used += text.width();
+            spans.push(Span::styled(text, style));
         }
     };
-    let source_chip = Span::styled(chip_label, chip_style(app, chip_background));
-    let banner_line = Line::from(vec![
-        Span::styled(app.mode_banner_text(), base_style),
-        Span::styled(chip_prefix, base_style),
-        source_chip,
-    ]);
-    let banner = Paragraph::new(banner_line).style(base_style);
+
+    push_segment(
+        format!("· {} ", app.nav_mode.as_str().to_uppercase()),
+        Style::default().fg(palette.muted).bg(palette.banner_bg),
+    );
+    push_segment(
+        format!("· THEME {} ", app.theme.as_str().to_uppercase()),
+        Style::default().fg(palette.warning).bg(palette.banner_bg),
+    );
+    if app.hide_read {
+        push_segment(
+            "· UNREAD ".to_string(),
+            Style::default()
+                .fg(palette.success)
+                .bg(palette.banner_bg)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+    if app.high_contrast {
+        push_segment(
+            "· CONTRAST HIGH ".to_string(),
+            Style::default()
+                .fg(palette.warning)
+                .bg(palette.banner_bg)
+                .add_modifier(Modifier::BOLD),
+        );
+    }
+
+    let pad = total_width.saturating_sub(used + chip_width);
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), base_style));
+    }
+    spans.push(Span::styled(chip_label, chip_style(app, palette, chip_bg)));
+
+    let banner = Paragraph::new(Line::from(spans)).style(base_style);
     f.render_widget(banner, area);
 }
 
@@ -167,23 +778,50 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
     } else {
         ""
     };
-    let title = if app.bookmarks_view {
-        format!(" pincer — Bookmarks ({}) ", app.bookmarks.len())
+    let source_accent = palette.source_color(app.feed.source(), app.bookmarks_view);
+    let title_line = if app.bookmarks_view {
+        Line::from(vec![
+            Span::styled(" pincer ", Style::default().fg(palette.muted)),
+            Span::styled("— ", Style::default().fg(palette.border)),
+            Span::styled(
+                format!("Bookmarks ({}) ", app.bookmarks.len()),
+                Style::default()
+                    .fg(source_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ])
     } else if app.nav_mode == NavMode::Infinite {
-        format!(
-            " pincer — {} ({} stories){} ",
-            app.feed.label(),
-            app.visible_story_count(),
-            unread_filter
-        )
+        Line::from(vec![
+            Span::styled(" pincer ", Style::default().fg(palette.muted)),
+            Span::styled("— ", Style::default().fg(palette.border)),
+            Span::styled(
+                app.feed.label(),
+                Style::default()
+                    .fg(source_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" ({} stories){} ", app.visible_story_count(), unread_filter),
+                Style::default().fg(palette.muted),
+            ),
+        ])
     } else {
-        format!(
-            " pincer — {} (page {}){} ",
-            app.feed.label(),
-            app.page,
-            unread_filter
-        )
+        Line::from(vec![
+            Span::styled(" pincer ", Style::default().fg(palette.muted)),
+            Span::styled("— ", Style::default().fg(palette.border)),
+            Span::styled(
+                app.feed.label(),
+                Style::default()
+                    .fg(source_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" (page {}){} ", app.page, unread_filter),
+                Style::default().fg(palette.muted),
+            ),
+        ])
     };
+
     if visible.is_empty() {
         let msg = if app.bookmarks_view {
             if app.bookmarks.is_empty() {
@@ -200,146 +838,70 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
         };
         let empty = Paragraph::new(msg)
             .style(Style::default().fg(palette.muted))
-            .block(Block::default().borders(Borders::ALL).title(title));
+            .block(rounded_block(palette).title(title_line));
         f.render_widget(empty, area);
         return;
     }
 
+    let selected_idx = app.selected.min(visible.len() - 1);
     let inner_width = area.width.saturating_sub(2) as usize;
-    let mut items = Vec::with_capacity(visible.len());
-    for &index in &visible {
-        let s = &app.active_stories()[index];
-        let read = app.is_story_read(s);
-        let mut spans = Vec::new();
-        let mut prefix_width = 0;
+    let items: Vec<ListItem> = match app.list_density {
+        ListDensity::Compact => {
+            build_compact_story_items(app, &visible, selected_idx, inner_width, palette)
+        }
+        ListDensity::Cozy => {
+            build_cozy_story_items(app, &visible, selected_idx, inner_width, palette)
+        }
+    };
 
-        if app.feed.is_mixed() || app.bookmarks_view {
-            let (token, color) = match s.feed.source() {
-                Some(Source::Lobsters) => ("[L] ", palette.accent),
-                Some(Source::HackerNews) => ("[H] ", palette.warning),
-                None => ("[?] ", palette.muted),
-            };
-            spans.push(Span::styled(token, Style::default().fg(color)));
-            prefix_width += token.width();
-        }
-        // Non-color state cues, rendered only when they apply. Reserving blank
-        // columns for the common unread/unbookmarked case pushed every
-        // headline rightwards for no information.
-        let mut state_marker = String::new();
-        if read {
-            state_marker.push('✓');
-        }
-        if !app.bookmarks_view && app.is_bookmarked(s) {
-            state_marker.push('★');
-        }
-        if !state_marker.is_empty() {
-            state_marker.push(' ');
-            prefix_width += state_marker.width();
-            spans.push(Span::styled(
-                state_marker,
-                Style::default().fg(palette.muted),
-            ));
-        }
-        spans.push(Span::styled(
-            s.title.as_str(),
-            Style::default().fg(if read { palette.muted } else { palette.text }),
-        ));
+    let mode_tag = if app.nav_mode == NavMode::Infinite {
+        "∞"
+    } else {
+        "pg"
+    };
+    let counter_badge = Line::from(vec![
+        Span::styled(
+            format!(" {}/{} ", selected_idx + 1, visible.len()),
+            Style::default().fg(palette.muted),
+        ),
+        Span::styled(
+            format!("· {} · {} ", app.list_density.as_str(), mode_tag),
+            Style::default().fg(palette.border),
+        ),
+    ])
+    .right_aligned();
 
-        let mut remaining = inner_width.saturating_sub(prefix_width + s.title.width());
-
-        // Try adding comment count
-        let cc_text = format!("  ({}c)", s.comment_count);
-        if cc_text.width() <= remaining {
-            remaining = remaining.saturating_sub(cc_text.width());
-            spans.push(Span::styled(cc_text, Style::default().fg(palette.muted)));
-        }
-
-        // Try adding tags
-        if !s.tags.is_empty() {
-            let tags_str = format!("  [{}]", s.tags.join(","));
-            if tags_str.width() <= remaining {
-                remaining = remaining.saturating_sub(tags_str.width());
-                spans.push(Span::styled(tags_str, Style::default().fg(palette.tag)));
-            }
-        }
-
-        // Try adding submitter
-        let user_text = format!("  by {}", s.submitter_user);
-        if user_text.width() <= remaining {
-            spans.push(Span::styled(user_text, Style::default().fg(palette.muted)));
-        }
-
-        items.push(ListItem::new(Line::from(spans)));
-    }
+    let block = rounded_block(palette)
+        .title(title_line)
+        .title_bottom(counter_badge);
 
     let list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .highlight_style(Style::default().add_modifier(Modifier::REVERSED))
+        .block(block)
+        .highlight_style(Style::default().bg(palette.selected_bg))
         .highlight_symbol("");
 
     let mut state = ListState::default();
-    state.select(Some(app.selected.min(visible.len() - 1)));
+    state.select(Some(selected_idx));
     f.render_stateful_widget(list, area, &mut state);
-}
 
-fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
-    let title = if app.article_title.is_empty() {
-        " article ".to_string()
-    } else {
-        format!(" {} ", app.article_title)
+    let rows_per_item = match app.list_density {
+        ListDensity::Compact => 1,
+        ListDensity::Cozy => 2,
     };
-
-    if app.article_loading {
-        let loading = Paragraph::new("Loading article...")
-            .style(Style::default().fg(palette.muted))
-            .block(Block::default().borders(Borders::ALL).title(title));
-        f.render_widget(loading, area);
-        return;
-    }
-    if app.article_text_is_empty() {
-        let message = "Could not load the article.\n\nPress r to retry, o to open in a browser,\nor Esc to go back.";
-        let error = Paragraph::new(message)
-            .style(Style::default().fg(palette.warning))
-            .block(Block::default().borders(Borders::ALL).title(title));
-        f.render_widget(error, area);
-        return;
-    }
-
-    let viewport_len = area.height.saturating_sub(2).max(1) as usize;
-    let scrollbar_visible = app.article_lines_len() > viewport_len;
-    let inner_width = area
-        .width
-        .saturating_sub(2 + if scrollbar_visible { 1 } else { 0 })
-        .max(1) as usize;
-    app.ensure_article_lines(inner_width);
-    app.article_viewport = viewport_len;
-    app.clamp_article_scroll();
-
-    let base_style = Style::default().fg(palette.text);
-    let match_style = Style::default()
-        .fg(palette.text)
-        .bg(palette.warning)
-        .add_modifier(Modifier::BOLD);
-    let lines: Vec<Line> = app
-        .article_lines()
-        .iter()
-        .map(|line| match app.article_active_search.as_deref() {
-            Some(query) => highlight_matches(line, query, base_style, match_style),
-            None => Line::from(Span::styled(line.clone(), base_style)),
-        })
-        .collect();
-
-    let paragraph = Paragraph::new(lines)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .scroll((app.article_scroll.min(u16::MAX as usize) as u16, 0));
-    f.render_widget(paragraph, area);
-
-    if scrollbar_visible {
-        let mut scrollbar_state = ScrollbarState::new(app.article_lines_len())
-            .position(app.article_scroll)
-            .viewport_content_length(viewport_len);
+    let viewport_rows = area.height.saturating_sub(2) as usize;
+    let total_rows = visible.len() * rows_per_item;
+    if total_rows > viewport_rows && viewport_rows > 0 {
+        let mut scrollbar_state = ScrollbarState::new(visible.len())
+            .position(selected_idx)
+            .viewport_content_length((viewport_rows / rows_per_item).max(1));
         f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight),
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .thumb_style(Style::default().fg(source_accent))
+                .track_style(Style::default().fg(palette.border)),
             area.inner(Margin {
                 vertical: 1,
                 horizontal: 0,
@@ -349,13 +911,585 @@ fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     }
 }
 
-/// Builds a line with case-insensitive occurrences of `query` highlighted.
+fn build_compact_story_items<'a>(
+    app: &'a App,
+    visible: &[usize],
+    selected_idx: usize,
+    inner_width: usize,
+    palette: &Palette,
+) -> Vec<ListItem<'a>> {
+    let mut items = Vec::with_capacity(visible.len());
+    for (row_pos, &index) in visible.iter().enumerate() {
+        let s = &app.active_stories()[index];
+        let read = app.is_story_read(s);
+        let is_selected = row_pos == selected_idx;
+        let mut spans = Vec::new();
+        let mut prefix_width = 0usize;
+
+        if app.feed.is_mixed() || app.bookmarks_view {
+            let (token, color) = match s.feed.source() {
+                Some(Source::Lobsters) => ("[L] ", palette.hot),
+                Some(Source::HackerNews) => ("[H] ", palette.warning),
+                None => ("[?] ", palette.muted),
+            };
+            spans.push(Span::styled(
+                token,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+            prefix_width += token.width();
+        }
+
+        // Non-color state cues, rendered only when they apply so unread and
+        // unbookmarked rows keep a flush-left headline with zero wasted gutter.
+        let bookmarked = !app.bookmarks_view && app.is_bookmarked(s);
+        if read {
+            spans.push(Span::styled("✓", Style::default().fg(palette.success)));
+            prefix_width += "✓".width();
+        }
+        if bookmarked {
+            spans.push(Span::styled("★", Style::default().fg(palette.warning)));
+            prefix_width += "★".width();
+        }
+        if read || bookmarked {
+            spans.push(Span::raw(" "));
+            prefix_width += 1;
+        }
+
+        let mut title_style = Style::default().fg(if read { palette.muted } else { palette.text });
+        if is_selected && !read {
+            title_style = title_style.add_modifier(Modifier::BOLD);
+        }
+        spans.push(Span::styled(s.title.as_str(), title_style));
+
+        let mut remaining = inner_width.saturating_sub(prefix_width + s.title.width());
+
+        // Comment count first so narrow terminals still surface discussion activity.
+        let cc_text = format!("  ({}c)", s.comment_count);
+        if cc_text.width() <= remaining {
+            remaining = remaining.saturating_sub(cc_text.width());
+            let cc_color = if s.comment_count >= 25 {
+                palette.accent
+            } else {
+                palette.muted
+            };
+            spans.push(Span::styled(cc_text, Style::default().fg(cc_color)));
+        }
+
+        // Heat-colored score badge
+        let score_text = format!("  ▲{}", s.score);
+        if score_text.width() <= remaining {
+            remaining = remaining.saturating_sub(score_text.width());
+            spans.push(Span::styled(score_text, palette.score_style(s.score)));
+        }
+
+        // Source domain cue
+        if let Some(domain) = story_domain(&s.url) {
+            let dom_text = format!("  ({domain})");
+            if dom_text.width() <= remaining {
+                remaining = remaining.saturating_sub(dom_text.width());
+                spans.push(Span::styled(
+                    dom_text,
+                    Style::default()
+                        .fg(palette.muted)
+                        .add_modifier(Modifier::ITALIC),
+                ));
+            }
+        }
+
+        // Tags (deterministic subtle tag hues)
+        if !s.tags.is_empty() {
+            let tags_str = format!("  [{}]", s.tags.join(","));
+            if tags_str.width() <= remaining {
+                remaining = remaining.saturating_sub(tags_str.width());
+                let primary_tag = s.tags[0].as_str();
+                spans.push(Span::styled(
+                    tags_str,
+                    Style::default().fg(palette.tag_color(primary_tag)),
+                ));
+            }
+        }
+
+        // Submitter
+        if !s.submitter_user.is_empty() {
+            let user_text = format!("  by {}", s.submitter_user);
+            if user_text.width() <= remaining {
+                spans.push(Span::styled(user_text, Style::default().fg(palette.muted)));
+            }
+        }
+
+        items.push(ListItem::new(Line::from(spans)));
+    }
+    items
+}
+
+fn build_cozy_story_items<'a>(
+    app: &'a App,
+    visible: &[usize],
+    selected_idx: usize,
+    inner_width: usize,
+    palette: &Palette,
+) -> Vec<ListItem<'a>> {
+    let mut items = Vec::with_capacity(visible.len());
+    for (row_pos, &index) in visible.iter().enumerate() {
+        let s = &app.active_stories()[index];
+        let read = app.is_story_read(s);
+        let is_selected = row_pos == selected_idx;
+        let bar_span = if is_selected {
+            Span::styled("▎", Style::default().fg(palette.selected_bar))
+        } else {
+            Span::raw(" ")
+        };
+
+        // Line 1: [bar] ▲ 142  [L] ✓★ Title  (domain.com)
+        let mut line1: Vec<Span> = Vec::new();
+        line1.push(bar_span.clone());
+        let score_col = format!(" ▲{:>3}  ", s.score);
+        let mut used1 = 1 + score_col.width();
+        line1.push(Span::styled(score_col, palette.score_style(s.score)));
+
+        if app.feed.is_mixed() || app.bookmarks_view {
+            let (token, color) = match s.feed.source() {
+                Some(Source::Lobsters) => ("[L] ", palette.hot),
+                Some(Source::HackerNews) => ("[H] ", palette.warning),
+                None => ("[?] ", palette.muted),
+            };
+            line1.push(Span::styled(
+                token,
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            ));
+            used1 += token.width();
+        }
+
+        let bookmarked = !app.bookmarks_view && app.is_bookmarked(s);
+        if read {
+            line1.push(Span::styled("✓", Style::default().fg(palette.success)));
+            used1 += "✓".width();
+        }
+        if bookmarked {
+            line1.push(Span::styled("★", Style::default().fg(palette.warning)));
+            used1 += "★".width();
+        }
+        if read || bookmarked {
+            line1.push(Span::raw(" "));
+            used1 += 1;
+        }
+
+        let mut title_style = Style::default().fg(if read { palette.muted } else { palette.text });
+        if is_selected && !read {
+            title_style = title_style.add_modifier(Modifier::BOLD);
+        }
+        line1.push(Span::styled(s.title.as_str(), title_style));
+        used1 += s.title.width();
+
+        let remaining1 = inner_width.saturating_sub(used1);
+        if let Some(domain) = story_domain(&s.url) {
+            let dom_text = format!("  ({domain})");
+            if dom_text.width() <= remaining1 {
+                line1.push(Span::styled(
+                    dom_text,
+                    Style::default()
+                        .fg(palette.muted)
+                        .add_modifier(Modifier::ITALIC),
+                ));
+            }
+        }
+
+        // Line 2: [bar]        [tag1] [tag2]  ·  12 comments  ·  by alice
+        let mut line2: Vec<Span> = Vec::new();
+        line2.push(bar_span);
+        line2.push(Span::raw("       "));
+        let mut used2 = 8usize;
+        let mut need_sep = false;
+
+        for tag in &s.tags {
+            let chip = format!("[{tag}] ");
+            if used2 + chip.width() > inner_width {
+                break;
+            }
+            used2 += chip.width();
+            line2.push(Span::styled(
+                chip,
+                Style::default().fg(palette.tag_color(tag)),
+            ));
+            need_sep = true;
+        }
+
+        let comments_label = if s.comment_count == 1 {
+            format!("{} comment", s.comment_count)
+        } else {
+            format!("{} comments", s.comment_count)
+        };
+        let sep_text = if need_sep { "· " } else { "" };
+        if used2 + sep_text.width() + comments_label.width() <= inner_width {
+            if need_sep {
+                line2.push(Span::styled("· ", Style::default().fg(palette.border)));
+                used2 += 2;
+            }
+            let cc_color = if s.comment_count >= 25 {
+                palette.accent
+            } else {
+                palette.muted
+            };
+            line2.push(Span::styled(
+                comments_label.clone(),
+                Style::default().fg(cc_color),
+            ));
+            used2 += comments_label.width();
+            need_sep = true;
+        }
+
+        if !s.submitter_user.is_empty() {
+            let prefix = if need_sep { " · by " } else { "by " };
+            let author_chunk = format!("{prefix}{}", s.submitter_user);
+            if used2 + author_chunk.width() <= inner_width {
+                if need_sep {
+                    line2.push(Span::styled(" · ", Style::default().fg(palette.border)));
+                }
+                line2.push(Span::styled(
+                    format!("by {}", s.submitter_user),
+                    Style::default().fg(palette.muted),
+                ));
+            }
+        }
+
+        items.push(ListItem::new(vec![Line::from(line1), Line::from(line2)]));
+    }
+    items
+}
+
+fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
+    let title_text = if app.article_title.is_empty() {
+        " article ".to_string()
+    } else {
+        format!(" {} ", app.article_title)
+    };
+    let title_line = Line::from(Span::styled(
+        title_text,
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    ));
+
+    if app.article_loading {
+        let loading = Paragraph::new(format!("{} Loading article...", app.spinner_char()))
+            .style(Style::default().fg(palette.warning))
+            .block(rounded_block(palette).title(title_line));
+        f.render_widget(loading, area);
+        return;
+    }
+    if app.article_text_is_empty() {
+        let message = "Could not load the article.\n\nPress r to retry, o to open in a browser,\nor Esc to go back.";
+        let error = Paragraph::new(message)
+            .style(Style::default().fg(palette.warning))
+            .block(rounded_block(palette).title(title_line));
+        f.render_widget(error, area);
+        return;
+    }
+
+    let viewport_len = area.height.saturating_sub(2).max(1) as usize;
+    // Estimate whether scrollbar will be needed based on usable width first.
+    let raw_inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let initial_read_width = raw_inner_width.clamp(1, MAX_ARTICLE_READ_WIDTH);
+    app.ensure_article_lines(initial_read_width);
+    let scrollbar_visible = app.article_lines_len() > viewport_len;
+    let usable_width = area
+        .width
+        .saturating_sub(2 + if scrollbar_visible { 1 } else { 0 })
+        .max(1) as usize;
+    let read_width = usable_width.clamp(1, MAX_ARTICLE_READ_WIDTH);
+    app.ensure_article_lines(read_width);
+    app.article_viewport = viewport_len;
+    app.clamp_article_scroll();
+
+    // Build top-right metadata pill (domain · ~X min read)
+    let mut meta_spans: Vec<Span> = Vec::new();
+    let domain = app
+        .current_story()
+        .or_else(|| app.selected_story())
+        .and_then(|s| story_domain(&s.url));
+    let read_mins = app.article_estimated_read_minutes();
+    if domain.is_some() || read_mins.is_some() {
+        meta_spans.push(Span::raw(" "));
+        if let Some(ref dom) = domain {
+            meta_spans.push(Span::styled(
+                dom.clone(),
+                Style::default()
+                    .fg(palette.muted)
+                    .add_modifier(Modifier::ITALIC),
+            ));
+            if read_mins.is_some() {
+                meta_spans.push(Span::styled(" · ", Style::default().fg(palette.border)));
+            }
+        }
+        if let Some(mins) = read_mins {
+            meta_spans.push(Span::styled(
+                format!("~{mins} min read"),
+                Style::default().fg(palette.accent),
+            ));
+        }
+        meta_spans.push(Span::raw(" "));
+    }
+
+    // Build bottom-right reading progress pill
+    let total_lines = app.article_lines_len();
+    let max_scroll = total_lines.saturating_sub(viewport_len);
+    let pct = (app.article_scroll.min(max_scroll) * 100)
+        .checked_div(max_scroll)
+        .map(|v| v.min(100))
+        .unwrap_or(100);
+    let bar = progress_bar_string(pct, 100, 8);
+    let progress_line = Line::from(vec![
+        Span::styled(format!(" {bar} "), Style::default().fg(palette.accent)),
+        Span::styled(format!("{pct:>3}% "), Style::default().fg(palette.muted)),
+    ])
+    .right_aligned();
+
+    let mut block = rounded_block(palette)
+        .title(title_line)
+        .title_bottom(progress_line);
+    if !meta_spans.is_empty() && area.width >= 56 {
+        block = block.title(Line::from(meta_spans).right_aligned());
+    }
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let base_style = Style::default().fg(palette.text);
+    let match_style = Style::default()
+        .fg(palette.chip_fg)
+        .bg(palette.warning)
+        .add_modifier(Modifier::BOLD);
+    let lines: Vec<Line> = app
+        .article_lines()
+        .iter()
+        .map(|line| {
+            style_rich_line(
+                line,
+                base_style,
+                None,
+                app.article_active_search.as_deref(),
+                match_style,
+                palette,
+            )
+        })
+        .collect();
+
+    // Center the reading column horizontally when the terminal is wider than
+    // the comfortable line measure.
+    let content_area = if inner.width as usize > read_width + 2 {
+        let extra =
+            (inner.width as usize).saturating_sub(read_width + usize::from(scrollbar_visible));
+        let left_pad = (extra / 2) as u16;
+        Rect {
+            x: inner.x.saturating_add(left_pad),
+            y: inner.y,
+            width: (read_width as u16).min(inner.width.saturating_sub(left_pad)),
+            height: inner.height,
+        }
+    } else {
+        Rect {
+            x: inner.x,
+            y: inner.y,
+            width: inner.width.saturating_sub(u16::from(scrollbar_visible)),
+            height: inner.height,
+        }
+    };
+
+    let paragraph =
+        Paragraph::new(lines).scroll((app.article_scroll.min(u16::MAX as usize) as u16, 0));
+    f.render_widget(paragraph, content_area);
+
+    if scrollbar_visible {
+        let mut scrollbar_state = ScrollbarState::new(total_lines)
+            .position(app.article_scroll)
+            .viewport_content_length(viewport_len);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .thumb_style(Style::default().fg(palette.accent))
+                .track_style(Style::default().fg(palette.border)),
+            area.inner(Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut scrollbar_state,
+        );
+    }
+}
+
+/// Renders a single line of comment/article text with lightweight rich styling:
+/// - `> blockquote` lines get a colored left bar and italic quote tint
+/// - `` `inline code` `` spans get a distinct fg/bg tint
+/// - `http://` / `https://` URLs get link color + underline
+/// - active search queries are highlighted with highest priority
+fn style_rich_line(
+    text: &str,
+    base: Style,
+    row_bg: Option<Color>,
+    search_query: Option<&str>,
+    match_style: Style,
+    palette: &Palette,
+) -> Line<'static> {
+    let apply_bg = |mut s: Style| -> Style {
+        if let Some(bg) = row_bg {
+            s = s.bg(bg);
+        }
+        s
+    };
+
+    let trimmed_start = text.trim_start();
+    if let Some(heading) = trimmed_start
+        .strip_prefix("### ")
+        .or_else(|| trimmed_start.strip_prefix("## "))
+        .or_else(|| trimmed_start.strip_prefix("# "))
+    {
+        let heading_style = apply_bg(
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        );
+        if let Some(query) = search_query {
+            if !query.is_empty() {
+                return Line::from(highlight_matches_spans(
+                    heading,
+                    query,
+                    heading_style,
+                    match_style,
+                ));
+            }
+        }
+        return Line::from(Span::styled(heading.to_string(), heading_style));
+    }
+
+    if let Some(quoted) = trimmed_start.strip_prefix('>') {
+        let quote_body = quoted.strip_prefix(' ').unwrap_or(quoted);
+        let quote_style = apply_bg(
+            Style::default()
+                .fg(palette.quote)
+                .add_modifier(Modifier::ITALIC),
+        );
+        let mut spans = vec![Span::styled(
+            "▎ ",
+            apply_bg(Style::default().fg(palette.accent)),
+        )];
+        if let Some(query) = search_query {
+            spans.extend(highlight_matches_spans(
+                quote_body,
+                query,
+                quote_style,
+                match_style,
+            ));
+        } else {
+            spans.push(Span::styled(quote_body.to_string(), quote_style));
+        }
+        return Line::from(spans);
+    }
+
+    if let Some(query) = search_query {
+        if !query.is_empty() {
+            return Line::from(highlight_matches_spans(text, query, base, match_style));
+        }
+    }
+
+    let code_style = Style::default().fg(palette.code_fg).bg(palette.code_bg);
+    let link_style = apply_bg(
+        Style::default()
+            .fg(palette.link)
+            .add_modifier(Modifier::UNDERLINED),
+    );
+
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let next_tick = rest.find('`');
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let next_url = match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+
+        let next_special = match (next_tick, next_url) {
+            (Some(t), Some(u)) => {
+                if t < u {
+                    Some((t, true))
+                } else {
+                    Some((u, false))
+                }
+            }
+            (Some(t), None) => Some((t, true)),
+            (None, Some(u)) => Some((u, false)),
+            (None, None) => None,
+        };
+
+        match next_special {
+            None => {
+                spans.push(Span::styled(rest.to_string(), base));
+                break;
+            }
+            Some((pos, true)) => {
+                if pos > 0 {
+                    spans.push(Span::styled(rest[..pos].to_string(), base));
+                }
+                let after_open = &rest[pos + 1..];
+                if let Some(close) = after_open.find('`') {
+                    if close > 0 {
+                        spans.push(Span::styled(after_open[..close].to_string(), code_style));
+                        rest = &after_open[close + 1..];
+                        continue;
+                    }
+                }
+                spans.push(Span::styled("`".to_string(), base));
+                rest = after_open;
+            }
+            Some((pos, false)) => {
+                if pos > 0 {
+                    spans.push(Span::styled(rest[..pos].to_string(), base));
+                }
+                let from_url = &rest[pos..];
+                let url_end = from_url
+                    .find(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '\'')
+                    })
+                    .unwrap_or(from_url.len());
+                let (url_part, trailing) = from_url.split_at(url_end);
+                let trimmed_url = url_part.trim_end_matches(['.', ',', ';', ':', '!', '?']);
+                if trimmed_url.is_empty() {
+                    spans.push(Span::styled(url_part.to_string(), base));
+                } else {
+                    spans.push(Span::styled(trimmed_url.to_string(), link_style));
+                    let punct = &url_part[trimmed_url.len()..];
+                    if !punct.is_empty() {
+                        spans.push(Span::styled(punct.to_string(), base));
+                    }
+                }
+                rest = trailing;
+            }
+        }
+    }
+
+    if spans.is_empty() {
+        Line::from(Span::styled(String::new(), base))
+    } else {
+        Line::from(spans)
+    }
+}
+
+/// Builds styled spans with case-insensitive occurrences of `query` highlighted.
 /// Works at character granularity so byte offsets never drift on Unicode
 /// case folding.
-fn highlight_matches(line: &str, query: &str, base: Style, match_style: Style) -> Line<'static> {
+fn highlight_matches_spans(
+    line: &str,
+    query: &str,
+    base: Style,
+    match_style: Style,
+) -> Vec<Span<'static>> {
     let query_chars: Vec<char> = query.to_lowercase().chars().collect();
     if query_chars.is_empty() || line.is_empty() {
-        return Line::from(Span::styled(line.to_string(), base));
+        return vec![Span::styled(line.to_string(), base)];
     }
     let indexed: Vec<(usize, char)> = line.char_indices().collect();
     let lower: Vec<char> = indexed
@@ -363,7 +1497,7 @@ fn highlight_matches(line: &str, query: &str, base: Style, match_style: Style) -
         .map(|(_, ch)| ch.to_lowercase().next().unwrap_or(*ch))
         .collect();
 
-    let mut spans: Vec<Span> = Vec::new();
+    let mut spans: Vec<Span<'static>> = Vec::new();
     let mut index = 0;
     while index < indexed.len() {
         let is_match = index + query_chars.len() <= lower.len()
@@ -386,11 +1520,39 @@ fn highlight_matches(line: &str, query: &str, base: Style, match_style: Style) -
             index += 1;
         }
     }
-    Line::from(spans)
+    spans
+}
+
+fn push_body_rails<'a>(
+    spans: &mut Vec<Span<'a>>,
+    depth: usize,
+    selected: bool,
+    row_bg: Option<Color>,
+    palette: &Palette,
+) {
+    let with_bg = |mut s: Style| -> Style {
+        if let Some(bg) = row_bg {
+            s = s.bg(bg);
+        }
+        s
+    };
+    let lead = if selected { "▎ " } else { "  " };
+    let lead_style = if selected {
+        with_bg(Style::default().fg(palette.selected_bar))
+    } else {
+        with_bg(Style::default())
+    };
+    spans.push(Span::styled(lead, lead_style));
+    for level in 0..depth {
+        spans.push(Span::styled(
+            "│ ",
+            with_bg(Style::default().fg(palette.rail_color(level))),
+        ));
+    }
 }
 
 fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
-    let title = if !app.story_detail_title.is_empty() {
+    let story_title = if !app.story_detail_title.is_empty() {
         format!(" {} ", app.story_detail_title)
     } else {
         app.current_story()
@@ -398,11 +1560,19 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
             .map(|s| format!(" {} ", s.title))
             .unwrap_or_else(|| " comments ".to_string())
     };
+    let source_accent = palette.source_color(app.feed.source(), app.bookmarks_view);
+    let title_line = Line::from(Span::styled(
+        story_title,
+        Style::default()
+            .fg(source_accent)
+            .add_modifier(Modifier::BOLD),
+    ));
 
     if app.comments_loading && app.comments.is_empty() {
         let msg = format!("{} Loading comments...", app.spinner_char());
-        let loading =
-            Paragraph::new(msg).block(Block::default().borders(Borders::ALL).title(title));
+        let loading = Paragraph::new(msg)
+            .style(Style::default().fg(palette.warning))
+            .block(rounded_block(palette).title(title_line));
         f.render_widget(loading, area);
         return;
     }
@@ -431,17 +1601,27 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
         };
         let empty = Paragraph::new(msg)
             .style(Style::default().fg(palette.muted))
-            .block(Block::default().borders(Borders::ALL).title(title));
+            .block(rounded_block(palette).title(title_line));
         f.render_widget(empty, area);
         return;
     }
+
+    let op_username = app
+        .current_story()
+        .or_else(|| app.selected_story())
+        .map(|s| s.submitter_user.clone())
+        .filter(|u| !u.is_empty());
+
+    let match_style = Style::default()
+        .fg(palette.chip_fg)
+        .bg(palette.warning)
+        .add_modifier(Modifier::BOLD);
 
     let mut lines: Vec<Line> = Vec::with_capacity(layout.total_lines);
     for span in &layout.spans {
         let actual_index = span.index;
         let c = &app.comments[actual_index];
-        let depth_indent = DEPTH_INDENTS[c.depth.min(MAX_THREAD_INDENT_LEVEL)];
-        let depth_prefix = if c.depth == 0 { "" } else { "\u{21B3} " };
+        let depth = c.depth.min(MAX_THREAD_INDENT_LEVEL);
         let selected = actual_index == app.comment_selected;
         let marker = if selected { "▶ " } else { "  " };
         let row_bg = if selected {
@@ -467,52 +1647,98 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
                     .add_modifier(Modifier::BOLD),
             )
         };
-        let header = Line::from(vec![
-            Span::styled(
-                marker,
-                with_row_bg(
-                    Style::default()
-                        .fg(palette.warning)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ),
-            Span::styled(depth_indent, with_row_bg(Style::default())),
-            Span::styled(
-                depth_prefix,
-                with_row_bg(Style::default().fg(palette.muted)),
-            ),
-            Span::styled(format!(" {} ", c.commenting_user), user_style),
-            Span::styled(" ", with_row_bg(Style::default())),
-            Span::styled(
-                format!("({})", c.score),
-                with_row_bg(Style::default().fg(palette.warning)),
-            ),
-        ]);
-        let body_style = if selected {
+
+        let mut header_spans: Vec<Span> = Vec::new();
+        header_spans.push(Span::styled(
+            marker,
             with_row_bg(
                 Style::default()
-                    .fg(palette.text)
+                    .fg(palette.warning)
                     .add_modifier(Modifier::BOLD),
-            )
+            ),
+        ));
+        if depth > 0 {
+            for level in 0..(depth - 1) {
+                header_spans.push(Span::styled(
+                    "│ ",
+                    with_row_bg(Style::default().fg(palette.rail_color(level))),
+                ));
+            }
+            header_spans.push(Span::styled(
+                "↳ ",
+                with_row_bg(Style::default().fg(palette.rail_color(depth - 1))),
+            ));
+        }
+        header_spans.push(Span::styled(format!(" {} ", c.commenting_user), user_style));
+        if op_username.as_deref() == Some(c.commenting_user.as_str()) {
+            header_spans.push(Span::styled(" ", with_row_bg(Style::default())));
+            header_spans.push(Span::styled(
+                " OP ",
+                Style::default()
+                    .fg(palette.op_fg)
+                    .bg(palette.op_bg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        header_spans.push(Span::styled(" ", with_row_bg(Style::default())));
+        header_spans.push(Span::styled(
+            format!("({})", c.score),
+            with_row_bg(palette.score_style(c.score)),
+        ));
+        let header = Line::from(header_spans);
+
+        let body_style = if selected {
+            with_row_bg(Style::default().fg(palette.text))
+        } else if c.is_deleted {
+            Style::default()
+                .fg(palette.muted)
+                .add_modifier(Modifier::ITALIC)
         } else {
             Style::default().fg(palette.muted)
         };
-        let body_lines: Vec<Line> = app
-            .wrapped_comment_lines(actual_index)
-            .map(|lines| {
-                lines
-                    .iter()
-                    .map(|line| Line::from(Span::styled(line.as_str(), body_style)))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let body_lines = if app.is_comment_collapsed(actual_index) {
-            vec![Line::from(Span::styled(
-                format!("{depth_indent}  [collapsed]"),
-                body_style.fg(palette.muted),
-            ))]
+
+        let body_indent = BODY_INDENTS[depth];
+        let body_lines: Vec<Line> = if app.is_comment_collapsed(actual_index) {
+            let reply_count = app.comment_reply_count(actual_index);
+            let suffix = match reply_count {
+                0 => String::new(),
+                1 => " (+1 reply)".to_string(),
+                n => format!(" (+{n} replies)"),
+            };
+            let mut collapsed_spans: Vec<Span> = Vec::new();
+            push_body_rails(&mut collapsed_spans, depth, selected, row_bg, palette);
+            collapsed_spans.push(Span::styled(
+                format!("▸ [collapsed]{suffix}"),
+                with_row_bg(
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::ITALIC),
+                ),
+            ));
+            vec![Line::from(collapsed_spans)]
         } else {
-            body_lines
+            app.wrapped_comment_lines(actual_index)
+                .map(|wrapped| {
+                    wrapped
+                        .iter()
+                        .map(|raw_line| {
+                            let content = raw_line.strip_prefix(body_indent).unwrap_or(raw_line);
+                            let mut row_spans: Vec<Span> = Vec::new();
+                            push_body_rails(&mut row_spans, depth, selected, row_bg, palette);
+                            let rich = style_rich_line(
+                                content,
+                                body_style,
+                                row_bg,
+                                app.active_search.as_deref(),
+                                match_style,
+                                palette,
+                            );
+                            row_spans.extend(rich.spans);
+                            Line::from(row_spans)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
         };
 
         let mut block = vec![header];
@@ -533,7 +1759,45 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     let end = (start + content_height).min(total);
     let window: Vec<Line> = lines.drain(start..end).collect();
 
-    let block = Block::default().borders(Borders::ALL).title(title);
+    let mut block = rounded_block(palette).title(title_line);
+
+    // Top-right progressive loading gauge while streaming HN comments
+    if app.comments_loading {
+        let loaded = app.comments.len();
+        let progress_badge = if let Some(expected) = app.comments_expected_total {
+            let expected = expected.max(loaded);
+            let bar = progress_bar_string(loaded, expected, 8);
+            Line::from(vec![
+                Span::styled(
+                    format!(" {} {loaded}/{expected} ", app.spinner_char()),
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!("{bar} "), Style::default().fg(palette.accent)),
+            ])
+            .right_aligned()
+        } else {
+            Line::from(Span::styled(
+                format!(" {} {loaded} loaded… ", app.spinner_char()),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .right_aligned()
+        };
+        block = block.title(progress_badge);
+    }
+
+    // Bottom-right comment position counter
+    let pos_label = layout
+        .selected
+        .map(|pos| format!(" {}/{} comments ", pos + 1, layout.spans.len()))
+        .unwrap_or_else(|| format!(" {} comments ", layout.spans.len()));
+    block = block.title_bottom(
+        Line::from(Span::styled(pos_label, Style::default().fg(palette.muted))).right_aligned(),
+    );
+
     if content_height > 0 {
         // Ratatui never clears the buffer; stale rows would linger when
         // scrolling back up from the end of the content.
@@ -552,7 +1816,13 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
             .position(start)
             .viewport_content_length(content_height.max(1));
         f.render_stateful_widget(
-            Scrollbar::new(ScrollbarOrientation::VerticalRight),
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .thumb_style(Style::default().fg(source_accent))
+                .track_style(Style::default().fg(palette.border)),
             area.inner(Margin {
                 vertical: 1,
                 horizontal: 0,
@@ -562,109 +1832,346 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     }
 }
 
+fn build_keycap_spans<'a>(pairs: &[(&'a str, &'a str)], palette: &Palette) -> Vec<Span<'a>> {
+    let key_style = Style::default()
+        .fg(palette.keycap_fg)
+        .add_modifier(Modifier::BOLD);
+    let desc_style = Style::default().fg(palette.muted);
+    let sep_style = Style::default().fg(palette.border);
+
+    let mut spans = Vec::with_capacity(pairs.len() * 3);
+    for (idx, &(key, desc)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" • ", sep_style));
+        }
+        spans.push(Span::styled(key, key_style));
+        spans.push(Span::styled(desc, desc_style));
+    }
+    spans
+}
+
 fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
-    let mut help = match app.current_view() {
-        View::List => {
-            "j/k move • enter=comments • s=save • u=unread • B=saved • 1-5/tab=feed • [ ] pgup/pgdn=page • r F5=refresh • m=mode • ? F1=help"
-        }
-        View::Comments => {
-            "j/k move • [ ] pgup/pgdn=page • /=search • n=next match • H=high-score • z=collapse • c=comment link • b=open thread • esc=back"
-        }
-        View::Article => {
-            "j/k scroll • / search • n next match • g/G top/bottom • pgup/pgdn=page • o=open in browser • r=reload • esc=back"
-        }
-    }
-    .to_string();
-    let mut hint = String::new();
-    if app.is_search_mode() {
-        help = format!("SEARCH: {} (Enter apply, Esc cancel)", app.search_input);
-        hint = "Recovery: Esc cancels search.".to_string();
-    } else if app.is_help_visible() {
-        hint = "Recovery: Press ? or Esc to close help.".to_string();
-    } else if app.comments_loading {
-        hint = "Loading comments… wait or press Esc to return.".to_string();
-    } else if app.stories_loading {
-        hint = "Loading stories… please wait.".to_string();
-    } else if app.status.to_ascii_lowercase().contains("error") {
-        hint = "Recovery: press r to retry. Esc returns to list.".to_string();
-    }
     let status_lower = app.status.to_ascii_lowercase();
-    let status = &app.status;
+    let is_error = status_lower.contains("error");
+    let is_loading = app.comments_loading
+        || app.stories_loading
+        || app.article_loading
+        || app.status.starts_with("Loading");
+    let is_positive = status_lower.starts_with("saved ")
+        || status_lower.starts_with("theme:")
+        || status_lower.starts_with("list density:")
+        || status_lower.starts_with("loaded ");
+
+    let (state_prefix, state_color) = if is_error {
+        ("[ERROR]", palette.hot)
+    } else if is_loading {
+        ("[LOADING]", palette.warning)
+    } else {
+        ("[INFO]", palette.accent)
+    };
+
+    let (source_token, source_color) = if app.bookmarks_view {
+        ("SRC:*", palette.saved)
+    } else {
+        match app.feed.source() {
+            Some(Source::Lobsters) => ("SRC:L", palette.hot),
+            Some(Source::HackerNews) => ("SRC:H", palette.warning),
+            None => ("SRC:A", palette.success),
+        }
+    };
+
+    let mut line1_spans: Vec<Span> = vec![
+        Span::styled(
+            state_prefix,
+            Style::default()
+                .fg(state_color)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("[{source_token}]"),
+            Style::default().fg(source_color),
+        ),
+    ];
+
+    if app.bookmarks_view {
+        line1_spans.push(Span::styled(
+            " [SAVED]",
+            Style::default()
+                .fg(palette.saved)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if app.hide_read {
+        line1_spans.push(Span::styled(
+            " [UNREAD]",
+            Style::default()
+                .fg(palette.success)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if app.comments_loading
+        || app.stories_loading
+        || app.background_refreshing
+        || app.article_loading
+    {
+        line1_spans.push(Span::styled(
+            format!(" {} ", app.spinner_char()),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    line1_spans.push(Span::raw(" "));
+
     // Fixed-width score indicator so status line doesn't jump
-    let score_str;
-    let score_part = if let Some(s) = app.selected_story() {
+    if let Some(s) = app.selected_story() {
         if matches!(app.current_view(), View::List) {
-            score_str = format!("score:{:>4}  ", s.score);
-            &score_str[..]
+            line1_spans.push(Span::styled(
+                format!("score:{:>4}  ", s.score),
+                palette.score_style(s.score),
+            ));
         } else {
-            "              "
+            line1_spans.push(Span::raw("              "));
         }
     } else {
-        "              "
-    };
-    let mut status_text = format!("{}{}", score_part, status.trim());
+        line1_spans.push(Span::raw("              "));
+    }
+
+    let mut status_msg = app.status.trim().to_string();
     if app.profiling_enabled {
         let last_load = app
             .last_comments_load_ms
             .map(|v| format!("{v}ms"))
             .unwrap_or_else(|| "n/a".to_string());
-        status_text = format!(
-            "{status_text} | frames={} last_load={last_load}",
+        status_msg = format!(
+            "{status_msg} | frames={} last_load={last_load}",
             app.frame_count
         );
     }
-    let state_prefix = if status_lower.contains("error") {
-        "[ERROR]"
-    } else if app.comments_loading || app.stories_loading || app.status.starts_with("Loading") {
-        "[LOADING]"
+    let msg_color = if is_error {
+        palette.hot
+    } else if is_loading {
+        palette.warning
+    } else if is_positive {
+        palette.success
     } else {
-        "[INFO]"
+        palette.muted
     };
-    let spinner = if app.comments_loading || app.stories_loading || app.background_refreshing {
-        format!(" {} ", app.spinner_char())
+    line1_spans.push(Span::styled(status_msg, Style::default().fg(msg_color)));
+
+    // Line 2: Keycap help strip or Search prompt
+    let mut hint = String::new();
+    let mut line2_spans: Vec<Span> = if app.is_search_mode() {
+        hint = "Recovery: Esc cancels search.".to_string();
+        vec![
+            Span::styled(
+                "SEARCH:",
+                Style::default()
+                    .fg(palette.chip_fg)
+                    .bg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" {} ", app.search_input),
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "(Enter apply, Esc cancel)",
+                Style::default().fg(palette.muted),
+            ),
+        ]
     } else {
-        String::new()
-    };
-    let view_badges = if app.bookmarks_view {
-        " [SAVED]"
-    } else if app.hide_read {
-        " [UNREAD]"
-    } else {
-        ""
-    };
-    let source_token = if app.bookmarks_view {
-        "SRC:*"
-    } else {
-        match app.feed.source() {
-            Some(Source::Lobsters) => "SRC:L",
-            Some(Source::HackerNews) => "SRC:H",
-            None => "SRC:A",
+        if app.is_help_visible() {
+            hint = "Recovery: Press ? or Esc to close help.".to_string();
+        } else if app.comments_loading {
+            hint = "Loading comments… wait or press Esc to return.".to_string();
+        } else if app.stories_loading {
+            hint = "Loading stories… please wait.".to_string();
+        } else if is_error {
+            hint = "Recovery: press r to retry. Esc returns to list.".to_string();
+        }
+        match app.current_view() {
+            View::List => build_keycap_spans(
+                &[
+                    ("j/k", " move"),
+                    ("enter", "=comments"),
+                    ("a", "=article"),
+                    ("s", "=save"),
+                    ("v", "=view"),
+                    ("T", "=theme"),
+                    ("[ ] pgup/pgdn", "=page"),
+                    ("r F5", "=refresh"),
+                    ("? F1", "=help"),
+                ],
+                palette,
+            ),
+            View::Comments => build_keycap_spans(
+                &[
+                    ("j/k", " move"),
+                    ("[ ] pgup/pgdn", "=page"),
+                    ("/", "=search"),
+                    ("n", "=next match"),
+                    ("H", "=high-score"),
+                    ("z", "=collapse"),
+                    ("T", "=theme"),
+                    ("c", "=permalink"),
+                    ("esc", "=back"),
+                ],
+                palette,
+            ),
+            View::Article => build_keycap_spans(
+                &[
+                    ("j/k", " scroll"),
+                    ("/", " search"),
+                    ("n", " next match"),
+                    ("g/G", " top/bottom"),
+                    ("pgup/pgdn", "=page"),
+                    ("o", "=browser"),
+                    ("T", "=theme"),
+                    ("r", "=reload"),
+                    ("esc", "=back"),
+                ],
+                palette,
+            ),
         }
     };
-    let status_line =
-        format!("{state_prefix} [{source_token}]{view_badges}{spinner} {status_text}");
-    let help_line = if hint.is_empty() {
-        help
-    } else {
-        format!("{help} | {hint}")
-    };
-    let text = format!("{status_line}\n{help_line}");
-    let p = Paragraph::new(text).style(Style::default().fg(palette.muted));
+
+    if !hint.is_empty() {
+        line2_spans.push(Span::styled(" | ", Style::default().fg(palette.border)));
+        line2_spans.push(Span::styled(hint, Style::default().fg(palette.warning)));
+    }
+
+    let p = Paragraph::new(vec![Line::from(line1_spans), Line::from(line2_spans)]);
     f.render_widget(p, area);
 }
 
-fn draw_help_overlay(f: &mut Frame, palette: &Palette) {
-    f.render_widget(Clear, f.area());
+fn help_row<'a>(key: &'a str, desc: &'a str, palette: &Palette) -> Line<'a> {
+    Line::from(vec![
+        Span::styled(
+            format!(" {key:<15}"),
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(desc, Style::default().fg(palette.text)),
+    ])
+}
 
-    let area = centered_rect(80, 70, f.area());
-    let help = "Help\n\nList: j/k/arrows, g/G/Home/End, 1-5 feeds, Tab, r/F5, [/] PageUp/PageDown, Enter\n      a article, s bookmark, u unread only, B saved stories, o link, b thread\nComments: j/k/arrows, g/G/Home/End, [/] PageUp/PageDown=page, / F3=search, n F4=next, H high-score, z collapse, c permalink\nArticle: j/k scroll, g/G/Home/End, PageUp/PageDown/space=page, / search, n next, r reload, o browser\nGlobal: m toggle mode, p profiling, ? F1=help, q quit, Esc back\nTheme: config ui.theme = dark | light | ansi";
-    let panel = Paragraph::new(help).block(
-        Block::default()
-            .title(" Keybindings ")
-            .borders(Borders::ALL)
-            .style(Style::default().bg(palette.overlay_bg).fg(palette.text)),
-    );
-    f.render_widget(panel, area);
+fn help_section<'a>(title: &'a str, palette: &Palette) -> Line<'a> {
+    Line::from(Span::styled(
+        format!(" {title}"),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn draw_help_overlay(f: &mut Frame, app: &App, palette: &Palette) {
+    let area = centered_rect(84, 78, f.area());
+    f.render_widget(Clear, area);
+
+    let outer = rounded_block(palette)
+        .title(Line::from(vec![
+            Span::styled(
+                " Help ",
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("— ", Style::default().fg(palette.border)),
+            Span::styled(
+                "Keybindings ",
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .title_bottom(
+            Line::from(Span::styled(
+                " Press ? or Esc to close ",
+                Style::default().fg(palette.muted),
+            ))
+            .right_aligned(),
+        )
+        .style(Style::default().bg(palette.overlay_bg).fg(palette.text));
+
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(2)])
+        .split(inner);
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(sections[0]);
+
+    let left_lines = vec![
+        help_section("Story List", palette),
+        help_row("j/k, ↑/↓", "Move selection", palette),
+        help_row("g/G, Home/End", "Jump to top / bottom", palette),
+        help_row("1-5, Tab", "Jump or cycle feeds", palette),
+        help_row("[ / ], PgUp/Dn", "Previous / next page", palette),
+        help_row("Enter", "Open threaded comments", palette),
+        help_row("a", "Open in-terminal article", palette),
+        help_row("s / B", "Save bookmark / Saved view", palette),
+        help_row("u", "Hide / show read stories", palette),
+        help_row("v", "Toggle compact / cozy cards", palette),
+        help_row("o / b", "Open link / thread in browser", palette),
+        help_row("r / F5", "Refresh current view", palette),
+    ];
+
+    let right_lines = vec![
+        help_section("Comments & Article", palette),
+        help_row("/ (F3) / n (F4)", "Search / next match", palette),
+        help_row("H", "Jump to high-score comment", palette),
+        help_row("z", "Collapse / expand comment", palette),
+        help_row("c", "Open comment permalink", palette),
+        help_row("Space / PgDn", "Page down in article", palette),
+        help_row("Esc / Backspace", "Return to story list", palette),
+        Line::from(""),
+        help_section("Appearance & Global", palette),
+        help_row("T", "Cycle color theme live", palette),
+        help_row("m", "Toggle paged / infinite mode", palette),
+        help_row("p", "Toggle frame/load profiling", palette),
+        help_row("? / F1 / q", "Toggle help / Quit", palette),
+    ];
+
+    let panel_style = Style::default().bg(palette.overlay_bg);
+    f.render_widget(Paragraph::new(left_lines).style(panel_style), cols[0]);
+    f.render_widget(Paragraph::new(right_lines).style(panel_style), cols[1]);
+
+    let footer_lines = vec![
+        Line::from(Span::styled(
+            "─".repeat(sections[1].width as usize),
+            Style::default().fg(palette.border),
+        )),
+        Line::from(vec![
+            Span::styled(" Theme: ", Style::default().fg(palette.muted)),
+            Span::styled(
+                app.theme.as_str(),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  (dark | pincer | catppuccin | tokyo-night | gruvbox | light | ansi)  •  Density: ",
+                Style::default().fg(palette.muted),
+            ),
+            Span::styled(
+                app.list_density.as_str(),
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]),
+    ];
+    f.render_widget(Paragraph::new(footer_lines).style(panel_style), sections[1]);
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {

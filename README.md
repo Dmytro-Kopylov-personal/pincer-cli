@@ -8,13 +8,21 @@ For internals — runtime loop, state machine, caching/prefetch, and concurrency
 
 ## Screenshots
 
-### Main page
+### Main page (compact)
 
 ![pincer-cli main page screenshot](assets/pincer-cli-main.png)
 
-### Comments view
+### Cozy cards & unified All feed (`v` toggle, `pincer` theme)
+
+![pincer-cli cozy mode screenshot](assets/pincer-cli-cozy.png)
+
+### Comments view (thread rails, OP badge & rich text)
 
 ![pincer-cli comments screenshot](assets/pincer-cli-comments-v2.png)
+
+### Article reader (centered column & reading progress)
+
+![pincer-cli article reader screenshot](assets/pincer-cli-article.png)
 
 ### Infinite mode
 
@@ -24,18 +32,19 @@ For internals — runtime loop, state machine, caching/prefetch, and concurrency
 
 ## Features
 
-- **Story feeds**: Lobsters (Hottest/Newest) + HN (Top/New), plus a unified **All** feed that interleaves both sources by rank; numbered feed tabs (`1`-`5`) and `Tab` cycling
+- **Story feeds**: Lobsters (Hottest/Newest) + HN (Top/New), plus a unified **All** feed that interleaves both sources by rank; interactive top feed tab bar with numbered tabs (`1`-`5`) and `Tab` cycling
+- **Story list views**: press `v` to toggle between **compact** (1-line) and **cozy** (2-line story cards with a left selection bar and aligned score column); heat-colored scores (`▲`), italic domain cues, deterministic tag hues, and soft selection highlights
 - **Navigation modes**: paged or infinite scroll (`m` toggles), with background prefetch and serve-while-revalidate caching
-- **Article reader**: press `a` to open the linked article as readable text inside the terminal — the page is fetched in a background thread and reduced to its readable body (readability extraction, cached; paywalled/JS-only sites show a recovery hint)
+- **Article reader**: press `a` to open the linked article as readable text inside a centered terminal column (capped at 86 cols on wide screens) with domain, estimated reading time, reading progress bar, and lightweight quote/code/link styling (readability extraction, cached; paywalled/JS-only sites show a recovery hint)
 - **Read tracking**: opening comments, the article, or the link/thread in a browser marks a story read (`✓` marker, dimmed title); `u` hides read stories; history and filter state persist across restarts
 - **Bookmarks**: `s` saves/unsaves the selected story and `B` opens the saved-stories view, persisted across restarts with enough metadata to browse offline
-- **Threaded comments** with readable indentation + wrapping
+- **Threaded comments** with rainbow vertical thread guide rails (`│`), `OP` author badge, collapsed reply counts, progressive loading progress gauge, and lightweight rich text (`>` blockquotes, `` `inline code` ``, underlined URLs)
 - **Comment tools**: search (`/`), next match (`n`), collapse (`z`), high-score jump (`H`)
 - **Open in browser**:
   - story link (`o`)
   - comments thread (`b`)
   - selected comment permalink (`c`)
-- **Themes**: `dark` (default), `light`, and `ansi` (16-color only) built-in, configurable
+- **Themes**: 7 built-in palettes — `dark` (default), `pincer`, `catppuccin`, `tokyo-night`, `gruvbox`, `light`, and `ansi` (strictly 16-color, zero RGB) — press `T` to cycle live or configure via file/env
 - **Performance behavior**:
   - non-blocking comment/article loading
   - progressive HN comment loading (quick preview, then full thread)
@@ -93,6 +102,7 @@ cargo build --release
 - `s`: bookmark / unbookmark the selected story
 - `B`: toggle the bookmarks view
 - `u`: hide / show read stories
+- `v`: toggle compact / cozy (2-line card) story list density
 - `Esc`: leave the bookmarks view, or quit from the feed
 
 ### Article view
@@ -119,7 +129,8 @@ cargo build --release
 
 ### Global
 
-- `?`: toggle help overlay
+- `?` or `F1`: toggle 2-column help overlay
+- `T`: cycle color theme live
 - `m`: toggle navigation mode
 - `p`: toggle profiling info in status line
 - `q`: quit
@@ -212,7 +223,8 @@ Set preset in `~/.config/pincer-cli/config.json`:
   },
   "ui": {
     "high_contrast": false,
-    "theme": "dark"
+    "theme": "dark",
+    "density": "compact"
   }
 }
 ```
@@ -222,7 +234,8 @@ Supported values:
 - `"plain"`
 - `startup.feed`: `"all"`, `"hottest"`, `"newest"`, `"hn-top"`, `"hn-new"`
 - `startup.nav_mode`: `"paged"` (default), `"infinite"`
-- `ui.theme`: `"dark"` (default), `"light"`, `"ansi"` (16-color only)
+- `ui.theme`: `"dark"` (default), `"pincer"`, `"catppuccin"`, `"tokyo-night"`, `"gruvbox"`, `"light"`, `"ansi"` (16-color only)
+- `ui.density`: `"compact"` (default), `"cozy"`
 
 You can also override by environment variable:
 
@@ -230,7 +243,8 @@ You can also override by environment variable:
 PINCER_KEYMAP=plain cargo run
 PINCER_STARTUP_FEED=all PINCER_STARTUP_PAGE=1 cargo run
 PINCER_STARTUP_RESTORE_FEED_PAGE=true cargo run
-PINCER_THEME=light cargo run
+PINCER_THEME=pincer cargo run
+PINCER_DENSITY=cozy cargo run
 PINCER_PREFETCH_MAX_PAGES=30 cargo run
 PINCER_HN_PROGRESSIVE_INITIAL_COMMENTS=12 PINCER_HN_PROGRESSIVE_STEP_COMMENTS=24 cargo run
 PINCER_HN_COMMENTS_FETCH_CONCURRENCY=16 cargo run
@@ -249,12 +263,19 @@ PINCER_HIGH_CONTRAST=1 cargo run
 ### Themes
 
 ```json
-{ "ui": { "theme": "light" } }
+{ "ui": { "theme": "pincer", "density": "cozy" } }
 ```
 
-`dark` is tuned for dark terminals, `light` for dark-on-light terminals, and
-`ansi` uses only the 16 ANSI colors so the UI follows the terminal's own
-palette. Override at runtime with `PINCER_THEME=dark|light|ansi`.
+Built-in themes:
+- `dark` (default) — crisp slate dark palette with cyan/coral/amber accents
+- `pincer` — signature crustacean palette (lobster coral + sunset amber on warm charcoal)
+- `catppuccin` — Catppuccin Mocha palette
+- `tokyo-night` — Tokyo Night palette
+- `gruvbox` — Gruvbox Dark palette
+- `light` — dark-on-light palette for light terminals
+- `ansi` — strictly 16 ANSI colors (zero truecolor RGB) so the UI follows your terminal's own palette
+
+Cycle themes live at any time with `T`, or override at startup with `PINCER_THEME=dark|pincer|catppuccin|tokyo-night|gruvbox|light|ansi`. Toggle list density with `v` or set `PINCER_DENSITY=compact|cozy`.
 
 ---
 

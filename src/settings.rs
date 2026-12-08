@@ -11,6 +11,7 @@ pub struct RuntimeSettings {
     pub restore_feed_page: bool,
     pub high_contrast: bool,
     pub theme: config::Theme,
+    pub density: config::ListDensity,
     pub prefetch_max_pages: u32,
     pub hn_progressive_initial_comments: usize,
     pub hn_progressive_step_comments: usize,
@@ -35,6 +36,7 @@ pub fn resolve(
     let mut restore_feed_page = false;
     let mut high_contrast = app.high_contrast;
     let mut theme = app.theme;
+    let mut density = app.list_density;
     let mut prefetch_max_pages = DEFAULT_PREFETCH_MAX_PAGES;
     let mut hn_progressive_initial_comments = DEFAULT_HN_PROGRESSIVE_INITIAL_COMMENTS;
     let mut hn_progressive_step_comments = DEFAULT_HN_PROGRESSIVE_STEP_COMMENTS;
@@ -74,6 +76,9 @@ pub fn resolve(
             }
             if let Some(cfg_theme) = ui.theme {
                 theme = cfg_theme;
+            }
+            if let Some(cfg_density) = ui.density {
+                density = cfg_density;
             }
         }
         if let Some(perf) = cfg.performance.as_ref() {
@@ -136,6 +141,12 @@ pub fn resolve(
             Err(err) => app.status = format!("Config warning: {}", err),
         }
     }
+    if let Ok(value) = std::env::var("PINCER_DENSITY") {
+        match value.parse::<config::ListDensity>() {
+            Ok(parsed) => density = parsed,
+            Err(err) => app.status = format!("Config warning: {}", err),
+        }
+    }
     if let Some(value) = parse_env_u32("PINCER_PREFETCH_MAX_PAGES", app) {
         prefetch_max_pages = value.max(1);
     }
@@ -173,6 +184,7 @@ pub fn resolve(
             restore_feed_page,
             high_contrast,
             theme,
+            density,
             prefetch_max_pages,
             hn_progressive_initial_comments,
             hn_progressive_step_comments,

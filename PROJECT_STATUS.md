@@ -10,13 +10,13 @@ bookmarks; persistence; and CI/release workflows.
 
 ## Current functionality
 
-- **Story list**: feed/source variants (Lobsters Hottest/Newest, HN Top/New, and a unified **All** feed that interleaves both providers by rank), story metadata, selection, refresh, feed switch (`Tab` or numbered tabs `1`-`5`), paged / infinite navigation (`m`), page navigation (`[`/`]`, `PageUp`/`PageDown`), and per-feed state so switching back is instant.
-- **Article reader**: `a` opens the selected story's linked article as readable terminal text. External pages are fetched in a background thread and reduced to their readable body with dom_smoothie (readability); Ask HN / Lobsters text posts render their story text locally. Cached per story, with in-article search (`/`, `n`), page scrolling, reload, and browser-open fallback.
+- **Story list**: feed/source variants (Lobsters Hottest/Newest, HN Top/New, and a unified **All** feed that interleaves both providers by rank), top feed tab bar, heat-colored scores (`▲`), italic domain cues, deterministic tag hues, compact / cozy 2-line card density toggle (`v`), selection, refresh, feed switch (`Tab` or numbered tabs `1`-`5`), paged / infinite navigation (`m`), page navigation (`[`/`]`, `PageUp`/`PageDown`), and per-feed state so switching back is instant.
+- **Article reader**: `a` opens the selected story's linked article as readable terminal text inside a centered column (capped at 86 chars on wide terminals) with domain, estimated reading time, reading progress bar, and lightweight quote/code/link styling. External pages are fetched in a background thread and reduced to their readable body with dom_smoothie (readability); Ask HN / Lobsters text posts render their story text locally. Cached per story, with in-article search (`/`, `n`), page scrolling, reload, and browser-open fallback.
 - **Read tracking**: opening a story's comments, article, or link/thread in a browser marks it read (persisted `✓` marker + muted title); `u` toggles an unread-only filter that hides read stories from feeds.
 - **Bookmarks**: `s` saves/unsaves the selected story and `B` toggles a saved-stories view that is browsable without a network request; bookmarks persist in `state.json`.
-- **Comments view**: threaded rendering with capped indentation, selected-row highlighting, scrollbar, comment permalink open (`c`), collapse/expand toggle (`z`), in-thread search (`/` + Enter), next search hit (`n`), and jump to next high-score comment (`H`). Comments/article requests are pinned to the story that was opened, so filtering or selection changes cannot retarget them.
+- **Comments view**: threaded rendering with rainbow vertical thread rails (`│`), capped indentation, `OP` submitter badge, collapsed reply counts, progressive HN loading bar, lightweight rich text (`>` quotes, `` `code` ``, underlined URLs), selected-row highlighting, slim scrollbar, comment permalink open (`c`), collapse/expand toggle (`z`), in-thread search (`/` + Enter), next search hit (`n`), and jump to next high-score comment (`H`). Comments/article requests are pinned to the story that was opened, so filtering or selection changes cannot retarget them.
 - **Browser actions**: story link (`o`), story comments (`b`), selected comment permalink (`c`) with explicit status/error feedback.
-- **Themes**: built-in `dark`, `light`, and `ansi` (16-color) palettes selectable via config or `PINCER_THEME`; high contrast remains a separate override.
+- **Themes**: 7 built-in palettes (`dark`, `pincer`, `catppuccin`, `tokyo-night`, `gruvbox`, `light`, and strictly 16-color `ansi`) selectable via config, `PINCER_THEME`, or live cycling (`T`); high contrast remains a separate override.
 - **Performance improvements**:
   - comments/article load in background threads (UI stays responsive),
   - progressive HN comment loading (first chunk, then full thread),
@@ -56,9 +56,9 @@ bookmarks; persistence; and CI/release workflows.
 
 ## Controls
 
-- **Global/list**: `j/k`, arrows, `g/G`, `tab` / `1`-`5` (feeds), `m` (nav mode), `r`, `enter`, `a` (article reader), `s` (bookmark), `B` (bookmarks view), `u` (unread filter), `o`, `b`, `[`/`]`, `PageUp`/`PageDown`, `?`, `p`, `q`
-- **Article**: `j/k`, arrows, `g/G`, `Space`/`PageUp`/`PageDown`, `/`, `n`, `o`, `r`, `Esc`, `?`, `p`, `q`
-- **Comments**: `j/k`, arrows, `g/G`, `/`, `n`, `H`, `z`, `o`, `b`, `c`, `Esc`, `?`, `p`, `q`
+- **Global/list**: `j/k`, arrows, `g/G`, `tab` / `1`-`5` (feeds), `v` (compact/cozy), `T` (cycle theme), `m` (nav mode), `r`, `enter`, `a` (article reader), `s` (bookmark), `B` (bookmarks view), `u` (unread filter), `o`, `b`, `[`/`]`, `PageUp`/`PageDown`, `?`, `p`, `q`
+- **Article**: `j/k`, arrows, `g/G`, `Space`/`PageUp`/`PageDown`, `/`, `n`, `o`, `r`, `T`, `Esc`, `?`, `p`, `q`
+- **Comments**: `j/k`, arrows, `g/G`, `/`, `n`, `H`, `z`, `o`, `b`, `c`, `T`, `Esc`, `?`, `p`, `q`
 
 ### Accessibility usage notes
 
@@ -83,8 +83,8 @@ Detailed design, invariants, and extension guidance:
 - `src/api.rs`: provider adapters + HTTP fetch, mixed-feed interleaving, article readability extraction, shared client, timeout/retry logic, permalink builder, and HN comment-tree flattening.
 - `src/cache.rs`: TTL story caches plus on-disk story/comments cache.
 - `src/settings.rs`: config + environment resolution.
-- `src/state.rs`: persisted local state load/save (selection, recent stories, read history, bookmarks).
-- `src/ui.rs`: ratatui rendering for list/comments/article/status + help overlay, theme palettes (dark/light/ansi).
+- `src/state.rs`: persisted local state load/save (selection, recent stories, read history, bookmarks, list density).
+- `src/ui.rs`: ratatui rendering for tab bar/list/comments/article/status + 2-column help overlay, 7 theme palettes (`dark`/`pincer`/`catppuccin`/`tokyo-night`/`gruvbox`/`light`/`ansi`).
 - `tests/*.rs`: render-oriented regression tests via `ratatui::TestBackend`.
 
 ## Test/quality status

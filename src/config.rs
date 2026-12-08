@@ -42,6 +42,48 @@ pub struct NetworkConfig {
 pub struct UiConfig {
     pub high_contrast: Option<bool>,
     pub theme: Option<Theme>,
+    pub density: Option<ListDensity>,
+}
+
+/// Visual density for the story list view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum ListDensity {
+    /// One-line-per-story compact list.
+    #[default]
+    Compact,
+    /// Two-line story cards with an aligned score column and dedicated metadata row.
+    Cozy,
+}
+
+impl ListDensity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Cozy => "cozy",
+        }
+    }
+
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::Compact => Self::Cozy,
+            Self::Cozy => Self::Compact,
+        }
+    }
+}
+
+impl FromStr for ListDensity {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "compact" | "default" => Ok(Self::Compact),
+            "cozy" | "comfortable" | "cards" => Ok(Self::Cozy),
+            _ => Err(format!(
+                "unknown density '{s}' (expected 'compact' or 'cozy')"
+            )),
+        }
+    }
 }
 
 /// Color scheme for the terminal UI.
@@ -51,6 +93,14 @@ pub enum Theme {
     /// Default scheme for dark terminals.
     #[default]
     Dark,
+    /// Signature warm crustacean palette (lobster coral + sunset amber).
+    Pincer,
+    /// Catppuccin Mocha palette.
+    Catppuccin,
+    /// Tokyo Night palette.
+    TokyoNight,
+    /// Gruvbox Dark palette.
+    Gruvbox,
     /// Dark-on-light scheme for light terminals.
     Light,
     /// Restricts the UI to the 16 ANSI terminal colors (no truecolor RGB).
@@ -58,12 +108,34 @@ pub enum Theme {
 }
 
 impl Theme {
+    pub const ALL: [Theme; 7] = [
+        Self::Dark,
+        Self::Pincer,
+        Self::Catppuccin,
+        Self::TokyoNight,
+        Self::Gruvbox,
+        Self::Light,
+        Self::Ansi,
+    ];
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Dark => "dark",
+            Self::Pincer => "pincer",
+            Self::Catppuccin => "catppuccin",
+            Self::TokyoNight => "tokyo-night",
+            Self::Gruvbox => "gruvbox",
             Self::Light => "light",
             Self::Ansi => "ansi",
         }
+    }
+
+    pub fn cycle(self) -> Self {
+        let idx = Self::ALL
+            .iter()
+            .position(|&candidate| candidate == self)
+            .unwrap_or(0);
+        Self::ALL[(idx + 1) % Self::ALL.len()]
     }
 }
 
@@ -73,10 +145,14 @@ impl FromStr for Theme {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
             "dark" | "default" => Ok(Self::Dark),
+            "pincer" | "lobster" | "coral" => Ok(Self::Pincer),
+            "catppuccin" | "mocha" | "catppuccin-mocha" => Ok(Self::Catppuccin),
+            "tokyo-night" | "tokyonight" | "tokyo" => Ok(Self::TokyoNight),
+            "gruvbox" | "gruvbox-dark" => Ok(Self::Gruvbox),
             "light" => Ok(Self::Light),
             "ansi" | "ansi16" | "ansi-16" | "16" => Ok(Self::Ansi),
             _ => Err(format!(
-                "unknown theme '{s}' (expected 'dark', 'light', or 'ansi')"
+                "unknown theme '{s}' (expected 'dark', 'pincer', 'catppuccin', 'tokyo-night', 'gruvbox', 'light', or 'ansi')"
             )),
         }
     }

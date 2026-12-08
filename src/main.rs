@@ -123,6 +123,7 @@ fn main() -> Result<()> {
     let (keymap, settings) = settings::resolve(&mut app, loaded_config.as_ref());
     app.high_contrast = settings.high_contrast;
     app.theme = settings.theme;
+    app.list_density = settings.density;
     api::set_runtime_config(api::ApiRuntimeConfig {
         connect_timeout_ms: settings.connect_timeout_ms,
         request_timeout_ms: settings.request_timeout_ms,
@@ -147,6 +148,15 @@ fn main() -> Result<()> {
             recent_story_keys = saved.recent_story_keys;
             app.load_read_history(saved.read_stories);
             app.load_bookmarks(saved.bookmarks);
+            if loaded_config
+                .as_ref()
+                .and_then(|c| c.ui.as_ref())
+                .and_then(|u| u.density)
+                .is_none()
+                && std::env::var("PINCER_DENSITY").is_err()
+            {
+                app.list_density = saved.list_density;
+            }
         }
         Ok(None) => {}
         Err(e) => app.status = format!("State load warning: {}", e),
@@ -472,6 +482,8 @@ fn handle_key(
                 | KeyAction::Escape
                 | KeyAction::ToggleProfiling
                 | KeyAction::ToggleNavMode
+                | KeyAction::CycleTheme
+                | KeyAction::ToggleDensity
                 | KeyAction::CycleFeed
                 | KeyAction::SelectFeed(_)
                 | KeyAction::ToggleHideRead
@@ -495,6 +507,16 @@ fn handle_key(
             };
         }
         KeyAction::ToggleNavMode => app.toggle_nav_mode(),
+        KeyAction::CycleTheme => {
+            let next = app.cycle_theme();
+            app.status = format!("Theme: {}", next.as_str());
+        }
+        KeyAction::ToggleDensity => {
+            if matches!(app.current_view(), View::List) {
+                let next = app.toggle_list_density();
+                app.status = format!("List density: {}", next.as_str());
+            }
+        }
         KeyAction::Quit => app.request_quit(),
         KeyAction::Escape => {
             if app.is_help_visible() {
@@ -1248,6 +1270,7 @@ fn persist_state(app: &App) -> Result<()> {
         recent_story_keys: app.recent_story_keys.clone(),
         read_stories: app.read_history(),
         bookmarks: app.bookmarks.clone(),
+        list_density: app.list_density,
     })
 }
 
@@ -1272,6 +1295,7 @@ fn open_comments_for_story(
     let short_id = story.short_id.clone();
     let feed = story.feed;
     let loading_title = story.title.clone();
+    let expected_comments = usize::try_from(story.comment_count).ok().filter(|&n| n > 0);
     // Pin the open story so read-filtering/navigation cannot retarget this
     // view or its permalinks at a different story.
     app.set_current_story(story);
@@ -1285,6 +1309,7 @@ fn open_comments_for_story(
     }
 
     app.begin_comments_loading(feed, short_id.clone(), loading_title);
+    app.comments_expected_total = expected_comments;
     let sender = comments_tx.clone();
     thread::spawn(move || {
         let started = Instant::now();

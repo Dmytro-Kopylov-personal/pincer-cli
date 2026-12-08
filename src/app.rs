@@ -1,6 +1,6 @@
 use crate::api::{story_key, ArticleText, Comment, Feed, Story, StoryDetail};
 use crate::cache::CachedStories;
-use crate::config::Theme;
+use crate::config::{ListDensity, Theme};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const COMMENTS_CACHE_CAPACITY: usize = 24;
@@ -134,6 +134,9 @@ pub struct App {
     pub comments: Vec<Comment>,
     pub comment_selected: usize,
     pub comments_loading: bool,
+    /// Expected total comment count from the story metadata while a thread is
+    /// progressively streaming in (used for the loading progress gauge).
+    pub comments_expected_total: Option<usize>,
     pub pending_comment_story_id: Option<String>,
     pub pending_comment_feed: Option<Feed>,
     comment_story_id: Option<String>,
@@ -180,6 +183,7 @@ pub struct App {
     pub status: String,
     pub high_contrast: bool,
     pub theme: Theme,
+    pub list_density: ListDensity,
     pub nav_mode: NavMode,
     pub needs_initial_load: bool,
     pub pending_refresh: bool,
@@ -214,6 +218,7 @@ impl App {
             comments: Vec::new(),
             comment_selected: 0,
             comments_loading: false,
+            comments_expected_total: None,
             pending_comment_story_id: None,
             pending_comment_feed: None,
             comment_story_id: None,
@@ -249,6 +254,7 @@ impl App {
             status: String::from("Loading..."),
             high_contrast: false,
             theme: Theme::default(),
+            list_density: ListDensity::default(),
             nav_mode: NavMode::Paged,
             needs_initial_load: false,
             pending_refresh: false,
@@ -617,6 +623,16 @@ impl App {
     #[must_use]
     pub fn article_text_is_empty(&self) -> bool {
         self.article_text.is_empty()
+    }
+
+    /// Rough reading time in whole minutes (~220 wpm, minimum 1 min when non-empty).
+    #[must_use]
+    pub fn article_estimated_read_minutes(&self) -> Option<usize> {
+        let words = self.article_text.split_whitespace().count();
+        if words == 0 {
+            return None;
+        }
+        Some(words.div_ceil(220).max(1))
     }
 
     /// Keeps the scroll offset inside the article's text.
@@ -1085,6 +1101,7 @@ impl App {
 
     pub fn clear_comments_loading(&mut self) {
         self.comments_loading = false;
+        self.comments_expected_total = None;
         self.pending_comment_story_id = None;
         self.pending_comment_feed = None;
     }
@@ -1336,6 +1353,20 @@ impl App {
             .unwrap_or(false)
     }
 
+    /// Counts direct and nested replies immediately following `actual_index`
+    /// in the thread tree (`depth > comment.depth`).
+    #[must_use]
+    pub fn comment_reply_count(&self, actual_index: usize) -> usize {
+        let Some(base_depth) = self.comments.get(actual_index).map(|c| c.depth) else {
+            return 0;
+        };
+        self.comments
+            .iter()
+            .skip(actual_index + 1)
+            .take_while(|c| c.depth > base_depth)
+            .count()
+    }
+
     pub fn start_search_mode(&mut self) {
         if matches!(self.flow, AppFlowState::Comments) {
             self.flow = AppFlowState::SearchingComments;
@@ -1512,6 +1543,18 @@ impl App {
     pub fn toggle_profiling(&mut self) {
         self.profiling_enabled = !self.profiling_enabled;
         self.needs_redraw = true;
+    }
+
+    pub fn cycle_theme(&mut self) -> Theme {
+        self.theme = self.theme.cycle();
+        self.needs_redraw = true;
+        self.theme
+    }
+
+    pub fn toggle_list_density(&mut self) -> ListDensity {
+        self.list_density = self.list_density.toggle();
+        self.needs_redraw = true;
+        self.list_density
     }
 
     pub fn toggle_nav_mode(&mut self) {
