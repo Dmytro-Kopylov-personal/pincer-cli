@@ -68,9 +68,12 @@ fn article_loading_and_error_states_render_recovery_hints() {
     let text = rendered_text(&render(&mut app, 60, 20));
     assert!(text.contains("Loading article..."));
 
-    app.fail_article("Error loading article: blocked".to_string());
-    let text = rendered_text(&render(&mut app, 60, 20));
+    app.fail_article(
+        "Error loading article: PDF documents cannot be previewed in the terminal".to_string(),
+    );
+    let text = rendered_text(&render(&mut app, 80, 20));
     assert!(text.contains("Could not load the article"));
+    assert!(text.contains("PDF documents cannot be previewed in the terminal"));
     assert!(text.contains("Press r to retry"));
     assert!(text.contains("Esc to go back"));
 }

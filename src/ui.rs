@@ -1178,10 +1178,35 @@ fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
         return;
     }
     if app.article_text_is_empty() {
-        let message = "Could not load the article.\n\nPress r to retry, o to open in a browser,\nor Esc to go back.";
-        let error = Paragraph::new(message)
-            .style(Style::default().fg(palette.warning))
-            .block(rounded_block(palette).title(title_line));
+        let mut lines = vec![Line::from(Span::styled(
+            "Could not load the article.",
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        ))];
+        if let Some(reason) = app.article_error.as_deref() {
+            let clean = reason
+                .strip_prefix("Error loading article: ")
+                .unwrap_or(reason)
+                .trim();
+            if !clean.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    clean.to_string(),
+                    Style::default().fg(palette.text),
+                )));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Press r to retry, o to open in a browser,",
+            Style::default().fg(palette.muted),
+        )));
+        lines.push(Line::from(Span::styled(
+            "or Esc to go back.",
+            Style::default().fg(palette.muted),
+        )));
+        let error = Paragraph::new(lines).block(rounded_block(palette).title(title_line));
         f.render_widget(error, area);
         return;
     }

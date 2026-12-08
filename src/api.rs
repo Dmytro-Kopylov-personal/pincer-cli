@@ -1,5 +1,6 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::thread;
@@ -116,16 +117,150 @@ pub struct ArticleText {
 /// Fetches a linked story URL and extracts the readable article body.
 ///
 /// Transport errors (timeouts, HTTP status, network hiccups) are retried per
-/// the runtime config; extraction itself is not retried since it would fail
-/// deterministically again.
+/// the runtime config; unsupported content types (such as PDFs or images) and
+/// extraction failures are not retried since they fail deterministically.
 pub fn fetch_article(url: &str) -> anyhow::Result<ArticleText> {
-    let html = fetch_text_with_retry(url)?;
-    extract_article_text(&html, url)
+    validate_article_url_extension(url)?;
+    let fetched = fetch_article_payload_with_retry(url)?;
+    if fetched.is_plain_text {
+        return extract_plain_article_text(&fetched.body);
+    }
+    extract_article_text(&fetched.body, url)
+}
+
+/// Fast-fails on URLs whose path obviously points to a non-HTML binary asset
+/// (PDF, images, archives, media) so we never waste bandwidth downloading them.
+pub fn validate_article_url_extension(raw_url: &str) -> anyhow::Result<()> {
+    let Ok(parsed) = url::Url::parse(raw_url) else {
+        return Ok(());
+    };
+    let path = parsed.path().to_ascii_lowercase();
+    if path.ends_with(".pdf") {
+        anyhow::bail!("PDF documents cannot be previewed in the terminal");
+    }
+    const BINARY_EXTS: &[&str] = &[
+        ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", ".mp4", ".webm", ".mov",
+        ".mp3", ".wav", ".ogg", ".flac", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z",
+        ".dmg", ".exe", ".bin", ".wasm",
+    ];
+    if let Some(ext) = BINARY_EXTS.iter().find(|&&ext| path.ends_with(ext)) {
+        anyhow::bail!("binary file ({ext}) cannot be previewed in the terminal");
+    }
+    Ok(())
+}
+
+/// Validates an HTTP `Content-Type` header for the in-terminal article reader.
+/// Returns `Ok(true)` for `text/plain`, `Ok(false)` for HTML/XML/missing header,
+/// and `Err` for non-text media types such as PDFs, images, audio, video, or archives.
+pub fn validate_article_content_type(content_type: Option<&str>) -> anyhow::Result<bool> {
+    let Some(raw) = content_type else {
+        return Ok(false);
+    };
+    let mime = raw
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if mime.is_empty() {
+        return Ok(false);
+    }
+    if mime == "application/pdf" || mime == "application/x-pdf" {
+        anyhow::bail!("PDF documents cannot be previewed in the terminal");
+    }
+    if mime == "text/plain" {
+        return Ok(true);
+    }
+    if matches!(
+        mime.as_str(),
+        "text/html" | "application/xhtml+xml" | "application/xml" | "text/xml"
+    ) || mime.starts_with("text/")
+    {
+        return Ok(false);
+    }
+    anyhow::bail!("unsupported content type ({mime}) cannot be previewed in the terminal");
+}
+
+/// Rejects raw byte payloads that are PDFs or binary blobs (for misconfigured
+/// servers that omit or lie about `Content-Type`).
+fn validate_raw_article_bytes(bytes: &[u8]) -> anyhow::Result<()> {
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &bytes[i..])
+        .unwrap_or(bytes);
+    if trimmed.starts_with(b"%PDF-") {
+        anyhow::bail!("PDF documents cannot be previewed in the terminal");
+    }
+    let sample = &bytes[..bytes.len().min(4096)];
+    if sample.contains(&0) {
+        anyhow::bail!("binary content cannot be previewed in the terminal");
+    }
+    let bad_ctrl = sample
+        .iter()
+        .filter(|&&b| (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f)
+        .count();
+    if !sample.is_empty() && bad_ctrl * 20 > sample.len() {
+        anyhow::bail!("binary content cannot be previewed in the terminal");
+    }
+    Ok(())
+}
+
+/// Strips ASCII/C1 terminal control characters (notably ESC `\x1b`) while
+/// preserving newlines and tabs so untrusted pages cannot corrupt the TUI.
+fn sanitize_terminal_text(text: &str) -> String {
+    text.chars()
+        .filter(|&ch| {
+            ch == '\n'
+                || ch == '\t'
+                || (!ch.is_control() && !(('\u{0080}'..='\u{009f}').contains(&ch)))
+        })
+        .collect()
+}
+
+fn looks_like_binary_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("%PDF-") {
+        return true;
+    }
+    let mut total = 0usize;
+    let mut suspicious = 0usize;
+    for ch in text.chars().take(4096) {
+        total += 1;
+        if ch == '\0' || ch == '\u{FFFD}' || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+        {
+            suspicious += 1;
+        }
+    }
+    total > 0 && suspicious * 20 > total
+}
+
+fn extract_plain_article_text(raw: &str) -> anyhow::Result<ArticleText> {
+    if raw.trim_start().starts_with("%PDF-") {
+        anyhow::bail!("PDF documents cannot be previewed in the terminal");
+    }
+    if looks_like_binary_text(raw) {
+        anyhow::bail!("binary content cannot be previewed in the terminal");
+    }
+    let text = sanitize_terminal_text(raw).trim().to_string();
+    if text.chars().count() < MIN_ARTICLE_TEXT_CHARS {
+        anyhow::bail!("no readable article content found");
+    }
+    Ok(ArticleText {
+        title: String::new(),
+        text,
+    })
 }
 
 /// Extracts the readable article body from an HTML page using the
 /// dom_smoothie readability port. Kept free of I/O so it can be unit tested.
 pub fn extract_article_text(html: &str, url: &str) -> anyhow::Result<ArticleText> {
+    if html.trim_start().starts_with("%PDF-") {
+        anyhow::bail!("PDF documents cannot be previewed in the terminal");
+    }
+    if looks_like_binary_text(html) {
+        anyhow::bail!("binary content cannot be previewed in the terminal");
+    }
     let config = dom_smoothie::Config {
         text_mode: dom_smoothie::TextMode::Formatted,
         ..Default::default()
@@ -135,10 +270,16 @@ pub fn extract_article_text(html: &str, url: &str) -> anyhow::Result<ArticleText
     let article = readability
         .parse()
         .map_err(|err| anyhow::anyhow!("article extraction failed: {err}"))?;
-    let mut text = article.text_content.trim().to_string();
+    let title = sanitize_terminal_text(&article.title).trim().to_string();
+    let mut text = sanitize_terminal_text(&article.text_content)
+        .trim()
+        .to_string();
+    if looks_like_binary_text(&text) {
+        anyhow::bail!("binary content cannot be previewed in the terminal");
+    }
     // The extracted body usually opens with the <h1>; drop it since the
     // article view already shows the title in its header.
-    let title_trimmed = article.title.trim();
+    let title_trimmed = title.as_str();
     if !title_trimmed.is_empty() {
         if let Some(rest) = text
             .strip_prefix(title_trimmed)
@@ -159,13 +300,15 @@ pub fn extract_article_text(html: &str, url: &str) -> anyhow::Result<ArticleText
             "no readable article content found (the site may require JavaScript or a login)"
         );
     }
-    Ok(ArticleText {
-        title: article.title,
-        text,
-    })
+    Ok(ArticleText { title, text })
 }
 
-fn fetch_text_with_retry(url: &str) -> anyhow::Result<String> {
+struct FetchedArticlePayload {
+    body: String,
+    is_plain_text: bool,
+}
+
+fn fetch_article_payload_with_retry(url: &str) -> anyhow::Result<FetchedArticlePayload> {
     let client = http_client()?;
     let cfg = runtime_config();
     let max_attempts = cfg.retry_attempts.max(1);
@@ -175,11 +318,36 @@ fn fetch_text_with_retry(url: &str) -> anyhow::Result<String> {
         match client.get(url).send() {
             Ok(resp) => match resp.error_for_status() {
                 Ok(ok) => {
-                    let html = ok.text()?;
-                    if html.len() > MAX_ARTICLE_HTML_BYTES {
-                        anyhow::bail!("article page is too large to fetch");
+                    let content_type = ok
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok());
+                    // Unsupported media types (PDF, images, archives, etc.) fail
+                    // deterministically — return immediately without retrying.
+                    let is_plain_text = validate_article_content_type(content_type)?;
+
+                    if let Some(len) = ok.content_length() {
+                        if len > MAX_ARTICLE_HTML_BYTES as u64 {
+                            anyhow::bail!("article page is too large to fetch");
+                        }
                     }
-                    return Ok(html);
+
+                    let mut bytes = Vec::new();
+                    let mut limited = ok.take((MAX_ARTICLE_HTML_BYTES + 1) as u64);
+                    match limited.read_to_end(&mut bytes) {
+                        Ok(_) => {
+                            if bytes.len() > MAX_ARTICLE_HTML_BYTES {
+                                anyhow::bail!("article page is too large to fetch");
+                            }
+                            validate_raw_article_bytes(&bytes)?;
+                            let body = String::from_utf8_lossy(&bytes).into_owned();
+                            return Ok(FetchedArticlePayload {
+                                body,
+                                is_plain_text,
+                            });
+                        }
+                        Err(e) => last_error = Some(e.into()),
+                    }
                 }
                 Err(e) => last_error = Some(e.into()),
             },
@@ -1209,5 +1377,49 @@ mod tests {
             "<html><body><div class=\"paywall\">Please subscribe to continue.</div></body></html>";
         let result = extract_article_text(html, "https://example.com/story");
         assert!(result.is_err(), "short/noise pages should fail extraction");
+    }
+
+    #[test]
+    fn content_type_validation_rejects_pdfs_and_binary_media() {
+        let pdf = super::validate_article_content_type(Some("application/pdf"));
+        assert!(pdf.is_err());
+        assert!(pdf.unwrap_err().to_string().contains("PDF"));
+
+        assert!(
+            super::validate_article_content_type(Some("application/pdf; charset=binary")).is_err()
+        );
+        assert!(super::validate_article_content_type(Some("image/png")).is_err());
+        assert!(super::validate_article_content_type(Some("application/octet-stream")).is_err());
+        assert!(!super::validate_article_content_type(Some("text/html; charset=utf-8")).unwrap());
+        assert!(super::validate_article_content_type(Some("text/plain; charset=utf-8")).unwrap());
+        assert!(!super::validate_article_content_type(None).unwrap());
+    }
+
+    #[test]
+    fn article_extraction_rejects_raw_pdf_and_strips_escape_sequences() {
+        let fake_pdf = "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\nstream\n\x00\x1b[2Jbinarygarbage\nendstream";
+        let err = extract_article_text(
+            fake_pdf,
+            "https://www.cs.cmu.edu/~cdm/resources/GoedelvonNeumann.pdf",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("PDF"));
+
+        let bytes_err = super::validate_raw_article_bytes(b"%PDF-1.7\n\x00\xff\xfe").unwrap_err();
+        assert!(bytes_err.to_string().contains("PDF"));
+
+        let html_with_esc = "<html><body><article><p>Safe text \x1b[31mwith enough words to pass readability extraction cleanly and safely.\x1b[0m</p></article></body></html>";
+        let extracted = extract_article_text(html_with_esc, "https://example.com/esc").unwrap();
+        assert!(
+            !extracted.text.contains('\x1b'),
+            "terminal escape bytes must be stripped from article text"
+        );
+
+        let url_err = super::validate_article_url_extension(
+            "https://www.cs.cmu.edu/~cdm/resources/GoedelvonNeumann.pdf",
+        )
+        .unwrap_err();
+        assert!(url_err.to_string().contains("PDF"));
+        assert!(super::validate_article_url_extension("https://example.com/post.html").is_ok());
     }
 }

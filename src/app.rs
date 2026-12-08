@@ -155,6 +155,8 @@ pub struct App {
     /// URL of the in-flight article fetch, if any.
     pub article_pending_url: Option<String>,
     pub article_title: String,
+    /// Last article load failure reason, displayed inside the article pane.
+    pub article_error: Option<String>,
     /// The article body as plain text; empty while loading or after a failed
     /// fetch (the UI shows loading/error states from the flags).
     article_text: String,
@@ -232,6 +234,7 @@ impl App {
             article_loading: false,
             article_pending_url: None,
             article_title: String::new(),
+            article_error: None,
             article_text: String::new(),
             article_lines: Vec::new(),
             article_lines_width: None,
@@ -524,6 +527,7 @@ impl App {
         self.article_story_short_id = Some(short_id);
         self.article_story_feed = Some(feed);
         self.article_title = title;
+        self.article_error = None;
         self.article_loading = false;
         self.article_pending_url = None;
         self.article_text.clear();
@@ -550,6 +554,7 @@ impl App {
             self.article_title = title;
         }
         self.article_text = text;
+        self.article_error = None;
         self.article_lines.clear();
         self.article_lines_width = None;
         self.article_scroll = 0;
@@ -565,6 +570,7 @@ impl App {
         self.article_lines_width = None;
         self.article_scroll = 0;
         self.clear_article_loading();
+        self.article_error = Some(message.clone());
         self.status = message;
         self.needs_redraw = true;
     }
@@ -1638,7 +1644,13 @@ pub fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
         .word_splitter(textwrap::WordSplitter::NoHyphenation);
     let mut lines = Vec::new();
     for paragraph in text.replace('\r', "").lines() {
-        let normalized = paragraph.replace('\t', "    ");
+        let cleaned: String = paragraph
+            .chars()
+            .filter(|&ch| {
+                ch == '\t' || (!ch.is_control() && !('\u{0080}'..='\u{009f}').contains(&ch))
+            })
+            .collect();
+        let normalized = cleaned.replace('\t', "    ");
         let trimmed = normalized.trim_end();
         if trimmed.is_empty() {
             lines.push(String::new());
