@@ -16,6 +16,10 @@ For internals — runtime loop, state machine, caching/prefetch, and concurrency
 
 ![pincer-cli cozy mode screenshot](assets/pincer-cli-cozy.png)
 
+### Split-pane preview (`w` toggle)
+
+![pincer-cli split-pane screenshot](assets/pincer-cli-split.png)
+
 ### Comments view (thread rails, OP badge & rich text)
 
 ![pincer-cli comments screenshot](assets/pincer-cli-comments-v2.png)
@@ -32,14 +36,15 @@ For internals — runtime loop, state machine, caching/prefetch, and concurrency
 
 ## Features
 
-- **Story feeds**: Lobsters (Hottest/Newest) + HN (Top/New), plus a unified **All** feed that interleaves both sources by rank; interactive top feed tab bar with numbered tabs (`1`-`5`) and `Tab` cycling
-- **Story list views**: press `v` to toggle between **compact** (1-line) and **cozy** (2-line story cards with a left selection bar and aligned score column); heat-colored scores (`▲`), italic domain cues, deterministic tag hues, and soft selection highlights
+- **Story feeds**: Lobsters (Hottest/Newest) + HN (Top/New/Ask/Show) + custom **RSS/Atom** feeds + a unified **All** feed that interleaves Lobsters & HN by rank; interactive clickable top feed tab bar (`1`-`8`, `B` Saved) and `Tab` cycling
+- **Story list views**: press `v` to toggle between **compact** (1-line) and **cozy** (2-line story cards with a left selection bar and aligned score column); press `w` on wide screens (`100+` cols) for a **live debounced split-pane preview** (story list + scrollable preview card that auto-fetches top comments or shows cached articles/self-posts); press `/` for live local filtering (`title`, `#tag`, domain, submitter) or `S` for **global HN Algolia search**; heat-colored scores (`▲`), italic domain cues, deterministic tag hues, and soft selection highlights
+- **Mouse & clipboard**: click feed tabs (`1`–`8`, `B`), scroll wheel in every view (including the split-pane preview), click/re-click stories to select/open, and press `y` anywhere to copy the current story, comment permalink, or lightbox image URL via OSC 52 (works natively in Ghostty, iTerm2, and over SSH)
 - **Navigation modes**: paged or infinite scroll (`m` toggles), with background prefetch and serve-while-revalidate caching
-- **Article reader**: press `a` to open the linked article as readable text inside a centered terminal column (capped at 86 cols on wide screens) with **inline terminal images** (auto-detected Kitty for Ghostty, iTerm2 inline images, Sixel, and universal halfblocks fallback) plus a full-screen image lightbox (`i`) and toggle (`I`), domain, estimated reading time, reading progress bar, and lightweight quote/code/link styling (readability extraction, cached; PDFs/binaries/paywalls show a clear recovery hint)
+- **Article & PDF reader**: press `a` to open the linked HTML article, plain-text post, or **PDF paper** (via `pdftotext` when installed or built-in pure-Rust PDF text extractor) inside a centered terminal column (capped at 86 cols on wide screens) with **inline terminal images** (auto-detected Kitty for Ghostty, iTerm2 inline images, Sixel, and universal halfblocks fallback), full-screen image lightbox (`i`), live toggle (`I`), **inline link picker (`L`)**, domain, estimated reading time, reading progress bar, and lightweight quote/code/link styling (readability extraction, cached; paywalled/JS-only/scanned sites show a clear recovery hint)
 - **Read tracking**: opening comments, the article, or the link/thread in a browser marks a story read (`✓` marker, dimmed title); `u` hides read stories; history and filter state persist across restarts
 - **Bookmarks**: `s` saves/unsaves the selected story and `B` opens the saved-stories view, persisted across restarts with enough metadata to browse offline
-- **Threaded comments** with rainbow vertical thread guide rails (`│`), `OP` author badge, collapsed reply counts, progressive loading progress gauge, and lightweight rich text (`>` blockquotes, `` `inline code` ``, underlined URLs)
-- **Comment tools**: search (`/`), next match (`n`), collapse (`z`), high-score jump (`H`)
+- **Threaded comments** with rainbow vertical thread guide rails (`│`), `OP` author badge, true subtree folding (`z`, `▸ [collapsed] (+N replies)`), root/parent thread jumps (`J`/`K`/`P`), progressive loading progress gauge, and lightweight rich text (`>` blockquotes, `` `inline code` ``, underlined URLs)
+- **Comment tools**: search (`/`), next match (`n`), fold subtree (`z`), jump to next/prev root (`J`/`K`), jump to parent (`P`), high-score jump (`H`), inline link picker (`L`), copy permalink (`y`)
 - **Open in browser**:
   - story link (`o`)
   - comments thread (`b`)
@@ -90,8 +95,8 @@ cargo build --release
 
 - `j` / `k` or `↓` / `↑`: move selection
 - `g` / `G`: top / bottom
-- `Tab`: cycle feeds (All, Lobsters Hottest/Newest, HN Top/New)
-- `1`-`5`: jump to feed tab (`1`=All, `2`=Lobsters Hottest, `3`=Lobsters Newest, `4`=HN Top, `5`=HN New)
+- `Tab`: cycle feeds (All, Lobsters Hottest/Newest, HN Top/New/Ask/Show, RSS)
+- `1`-`8`: jump to feed tab (`1`=All, `2`=Lobsters Hot, `3`=Lobsters New, `4`=HN Top, `5`=HN New, `6`=Ask HN, `7`=Show HN, `8`=Custom RSS)
 - `m`: toggle paged / infinite-scroll navigation
 - `r`: refresh current feed/page
 - `[` / `]` or `PgUp` / `PgDn`: previous / next page (paged mode) or jump a screen (infinite mode)
@@ -103,7 +108,11 @@ cargo build --release
 - `B`: toggle the bookmarks view
 - `u`: hide / show read stories
 - `v`: toggle compact / cozy (2-line card) story list density
-- `Esc`: leave the bookmarks view, or quit from the feed
+- `w`: toggle live split-pane preview on wide terminals (`100+` cols); `{` / `}` or mouse wheel scrolls the preview
+- `/`: live filter loaded stories by title, `#tag`, domain, or submitter (`Esc` clears)
+- `S`: search all of Hacker News via Algolia (`Esc` returns to feed)
+- `y`: copy selected story URL to clipboard (OSC 52)
+- `Esc`: clear active filter, leave search results or bookmarks view, or quit from the feed
 
 ### Article view
 
@@ -112,9 +121,9 @@ cargo build --release
 - `g` / `G`: top / bottom
 - `/`: search within the article
 - `n`: next search match
-- `o`: open the original page in browser (or current image URL inside the lightbox)
-- `i`: open / close full-screen image lightbox (`←`/`→` or `h`/`l` step images, `o` opens image in browser)
+- `i`: open / close full-screen image lightbox (`←`/`→` or `h`/`l` step images, `o` opens image in browser, `y` copies image URL)
 - `I`: toggle inline article images on / off
+- `L`: open inline link picker (`Enter`/`o` browser, `a` read in-app, `y` copy URL)
 - `r`: reload (re-fetch + re-extract)
 - `Esc`: back to list
 
@@ -125,8 +134,12 @@ cargo build --release
 - `/`: start search
 - `n`: next search match
 - `H`: jump to next high-score comment
-- `z`: collapse/expand selected comment
+- `J` / `K`: jump to next / previous top-level root comment
+- `P`: jump to parent comment
+- `z`: fold / unfold selected comment and its reply subtree
+- `L`: open inline link picker for URLs in the selected comment (or thread)
 - `c`: open selected comment permalink
+- `y`: copy selected comment permalink (OSC 52)
 - `Esc` or `Backspace`: back to list
 
 ### Global
@@ -227,19 +240,24 @@ Set preset in `~/.config/pincer-cli/config.json`:
     "high_contrast": false,
     "theme": "dark",
     "density": "compact",
-    "images": true
-  }
+    "images": true,
+    "split_pane": false
+  },
+  "feeds": [
+    { "name": "Rust Blog", "url": "https://blog.rust-lang.org/feed.xml" }
+  ]
 }
 ```
 
 Supported values:
 - `"vim"` (default)
 - `"plain"`
-- `startup.feed`: `"all"`, `"hottest"`, `"newest"`, `"hn-top"`, `"hn-new"`
+- `startup.feed`: `"all"`, `"hottest"`, `"newest"`, `"hn-top"`, `"hn-new"`, `"hn-ask"`, `"hn-show"`, `"rss"`
 - `startup.nav_mode`: `"paged"` (default), `"infinite"`
 - `ui.theme`: `"dark"` (default), `"pincer"`, `"catppuccin"`, `"tokyo-night"`, `"gruvbox"`, `"light"`, `"ansi"` (16-color only)
 - `ui.density`: `"compact"` (default), `"cozy"`
 - `ui.images`: `true` (default), `false`
+- `ui.split_pane`: `false` (default), `true`
 
 You can also override by environment variable:
 
@@ -250,6 +268,7 @@ PINCER_STARTUP_RESTORE_FEED_PAGE=true cargo run
 PINCER_THEME=pincer cargo run
 PINCER_DENSITY=cozy cargo run
 PINCER_IMAGES=false cargo run
+PINCER_SPLIT_PANE=true cargo run
 PINCER_PREFETCH_MAX_PAGES=30 cargo run
 PINCER_HN_PROGRESSIVE_INITIAL_COMMENTS=12 PINCER_HN_PROGRESSIVE_STEP_COMMENTS=24 cargo run
 PINCER_HN_COMMENTS_FETCH_CONCURRENCY=16 cargo run

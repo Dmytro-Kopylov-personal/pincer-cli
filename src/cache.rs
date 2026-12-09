@@ -57,6 +57,7 @@ fn comments_cache_path(feed: Feed, short_id: &str) -> anyhow::Result<PathBuf> {
     let source = match feed.source() {
         Some(crate::api::Source::Lobsters) => "lobsters",
         Some(crate::api::Source::HackerNews) => "hn",
+        Some(crate::api::Source::Rss) => "rss",
         None => "all",
     };
     Ok(dir.join(format!("comments_{source}_{short_id}.json")))

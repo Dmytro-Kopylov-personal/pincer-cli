@@ -1,20 +1,25 @@
 use anyhow::Result;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEventKind},
+    event::{
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
+        MouseEvent, MouseEventKind,
+    },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use pincer_cli::api;
-use pincer_cli::app::{App, NavMode, View, INLINE_IMAGE_MAX_COLS, INLINE_IMAGE_MAX_ROWS};
+use pincer_cli::app::{
+    osc52_clipboard_sequence, App, NavMode, View, INLINE_IMAGE_MAX_COLS, INLINE_IMAGE_MAX_ROWS,
+};
 use pincer_cli::cache;
-use pincer_cli::config;
+use pincer_cli::config::{self, ListDensity};
 use pincer_cli::keymap::{KeyAction, KeyContext, Keymap};
 use pincer_cli::settings;
 use pincer_cli::state;
 use pincer_cli::ui;
 use ratatui::{backend::CrosstermBackend, layout::Size, Terminal};
 use ratatui_image::{picker::Picker, sliced::SlicedProtocol, Resize};
-use std::io;
+use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
@@ -72,6 +77,17 @@ struct ArticleImageLoadResult {
     result: Result<(image::DynamicImage, Option<SlicedProtocol>, u16), String>,
 }
 
+struct GlobalSearchResult {
+    query: String,
+    result: Result<Vec<api::Story>, String>,
+}
+
+struct PreviewCommentsResult {
+    feed: api::Feed,
+    short_id: String,
+    detail: api::StoryDetail,
+}
+
 /// Input-related settings bundled to keep the key handler signature small.
 #[derive(Clone, Copy)]
 struct InputConfig {
@@ -91,7 +107,12 @@ struct TerminalRestore;
 impl Drop for TerminalRestore {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = execute!(
+            io::stdout(),
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
     }
 }
 
@@ -121,7 +142,7 @@ fn main() -> Result<()> {
     enable_raw_mode()?;
     let _terminal_restore = TerminalRestore;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
@@ -139,6 +160,7 @@ fn main() -> Result<()> {
     app.theme = settings.theme;
     app.list_density = settings.density;
     app.images_enabled = settings.images;
+    app.split_pane = settings.split_pane;
     api::set_runtime_config(api::ApiRuntimeConfig {
         connect_timeout_ms: settings.connect_timeout_ms,
         request_timeout_ms: settings.request_timeout_ms,
@@ -171,6 +193,15 @@ fn main() -> Result<()> {
                 && std::env::var("PINCER_DENSITY").is_err()
             {
                 app.list_density = saved.list_density;
+            }
+            if loaded_config
+                .as_ref()
+                .and_then(|c| c.ui.as_ref())
+                .and_then(|u| u.split_pane)
+                .is_none()
+                && std::env::var("PINCER_SPLIT_PANE").is_err()
+            {
+                app.split_pane = saved.split_pane;
             }
         }
         Ok(None) => {}
@@ -223,6 +254,8 @@ fn run(
     let (prefetch_tx, prefetch_rx) = mpsc::channel::<StoriesPrefetchResult>();
     let (article_tx, article_rx) = mpsc::channel::<ArticleLoadResult>();
     let (image_tx, image_rx) = mpsc::channel::<ArticleImageLoadResult>();
+    let (search_tx, search_rx) = mpsc::channel::<GlobalSearchResult>();
+    let (preview_tx, preview_rx) = mpsc::channel::<PreviewCommentsResult>();
     // Seed cache from disk so stale-while-revalidate has data on startup.
     // Also pre-populate feed states so the first Tab to any feed is instant.
     for feed in [
@@ -267,6 +300,9 @@ fn run(
     let mut last_tab_top_refresh = Instant::now();
     let mut last_autosave = Instant::now();
     let mut state_dirty = false;
+    let mut preview_last_key: Option<String> = None;
+    let mut preview_settled_at = Instant::now();
+    let mut preview_requested_key: Option<String> = None;
 
     loop {
         app.tick_frame();
@@ -363,6 +399,47 @@ fn run(
         apply_comments_load_results(app, comments_rx);
         apply_article_load_results(app, &article_rx, &image_tx);
         apply_article_image_results(app, &image_rx);
+        apply_global_search_results(app, &search_rx);
+        apply_preview_results(app, &preview_rx);
+
+        // Debounced live preview fetch for split-pane mode (~300ms dwell).
+        if app.split_pane && matches!(app.current_view(), View::List) {
+            let current_key = app.selected_story().map(|s| s.key());
+            if current_key != preview_last_key {
+                preview_last_key = current_key;
+                preview_settled_at = Instant::now();
+            } else if let Some(story) = app.selected_story().cloned() {
+                let key = story.key();
+                let needs_fetch = story.description_plain.trim().is_empty()
+                    && !matches!(story.feed.source(), Some(api::Source::Rss) | None)
+                    && app
+                        .cached_story_detail(story.feed, &story.short_id)
+                        .is_none()
+                    && app.cached_article(story.feed, &story.short_id).is_none()
+                    && preview_requested_key.as_deref() != Some(key.as_str())
+                    && preview_settled_at.elapsed() >= Duration::from_millis(300);
+                if needs_fetch {
+                    preview_requested_key = Some(key);
+                    let sender = preview_tx.clone();
+                    let feed = story.feed;
+                    let short_id = story.short_id.clone();
+                    thread::spawn(move || {
+                        let res = if matches!(feed.source(), Some(api::Source::HackerNews)) {
+                            api::fetch_story_detail_progressive(feed, &short_id, 6, 6, |_| {})
+                        } else {
+                            api::fetch_story_detail(feed, &short_id)
+                        };
+                        if let Ok(detail) = res {
+                            let _ = sender.send(PreviewCommentsResult {
+                                feed,
+                                short_id,
+                                detail,
+                            });
+                        }
+                    });
+                }
+            }
+        }
 
         if app.is_quitting() {
             break;
@@ -372,7 +449,8 @@ fn run(
             || app.comments_loading
             || app.background_refreshing
             || app.article_loading
-            || app.article_images_loading();
+            || app.article_images_loading()
+            || app.global_search_loading;
         let poll_duration = if loading {
             Duration::from_millis(80)
         } else {
@@ -391,6 +469,7 @@ fn run(
                         comments_tx,
                         &article_tx,
                         &image_tx,
+                        &search_tx,
                         InputConfig { keymap, settings },
                     );
                     state_dirty = true;
@@ -406,6 +485,28 @@ fn run(
                         );
                     }
                     // Infinite scroll: preload next page when approaching bottom
+                    if app.needs_more_stories() {
+                        app.page = app.page.saturating_add(1);
+                        refresh_stories(
+                            app,
+                            &stories_tx,
+                            &prefetch_tx,
+                            true,
+                            settings.prefetch_max_pages,
+                        );
+                    }
+                }
+                Event::Mouse(mouse) => {
+                    handle_mouse(
+                        app,
+                        mouse,
+                        &stories_tx,
+                        &prefetch_tx,
+                        comments_tx,
+                        &article_tx,
+                        &image_tx,
+                        settings,
+                    );
                     if app.needs_more_stories() {
                         app.page = app.page.saturating_add(1);
                         refresh_stories(
@@ -442,6 +543,7 @@ fn handle_key(
     comments_tx: &Sender<CommentsLoadResult>,
     article_tx: &Sender<ArticleLoadResult>,
     image_tx: &Sender<ArticleImageLoadResult>,
+    search_tx: &Sender<GlobalSearchResult>,
     config: InputConfig,
 ) {
     let keymap = config.keymap;
@@ -449,6 +551,39 @@ fn handle_key(
     if app.is_help_visible() {
         match code {
             KeyCode::Esc | KeyCode::Char('?') => app.toggle_help(),
+            KeyCode::Char('q') => app.request_quit(),
+            _ => {}
+        }
+        return;
+    }
+
+    if app.link_picker_open {
+        match code {
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('L') => app.close_link_picker(),
+            KeyCode::Down | KeyCode::Char('j') => app.move_link_picker(1),
+            KeyCode::Up | KeyCode::Char('k') => app.move_link_picker(-1),
+            KeyCode::Enter | KeyCode::Char('o') => {
+                if let Some(link) = app.selected_picker_link().cloned() {
+                    app.close_link_picker();
+                    open_web_url(
+                        app,
+                        &link.url,
+                        "Opened link in browser",
+                        "Error opening link",
+                    );
+                }
+            }
+            KeyCode::Char('a') => {
+                if let Some(link) = app.selected_picker_link().cloned() {
+                    app.close_link_picker();
+                    open_url_in_article_reader(app, &link.label, &link.url, article_tx, image_tx);
+                }
+            }
+            KeyCode::Char('y') => {
+                if let Some(link) = app.selected_picker_link().cloned() {
+                    copy_url_to_clipboard(app, &link.url, "link URL");
+                }
+            }
             KeyCode::Char('q') => app.request_quit(),
             _ => {}
         }
@@ -479,34 +614,59 @@ fn handle_key(
                     );
                 }
             }
+            KeyCode::Char('y') => {
+                if let Some(img) = app.article_images.get(app.image_lightbox_index).cloned() {
+                    copy_url_to_clipboard(app, &img.url, "image URL");
+                }
+            }
             KeyCode::Char('q') => app.request_quit(),
             _ => {}
         }
         return;
     }
 
-    if app.is_search_mode() && matches!(app.current_view(), View::Comments | View::Article) {
+    if app.is_search_mode() {
+        let is_global = app.is_global_search_input();
         match keymap.action_for(KeyContext::Search, code) {
             Some(KeyAction::SearchCancel) => {
-                if matches!(app.current_view(), View::Article) {
-                    app.clear_article_search();
+                if is_global {
+                    app.cancel_global_search();
                 } else {
-                    app.clear_search_mode();
+                    match app.current_view() {
+                        View::List => app.clear_list_search(),
+                        View::Article => app.clear_article_search(),
+                        View::Comments => app.clear_search_mode(),
+                    }
                 }
             }
             Some(KeyAction::SearchApply) => {
-                if matches!(app.current_view(), View::Article) {
-                    app.apply_article_search();
+                if is_global {
+                    let query = app.search_input.trim().to_string();
+                    if query.is_empty() {
+                        app.cancel_global_search();
+                    } else {
+                        start_global_hn_search(app, query, search_tx);
+                    }
                 } else {
-                    app.apply_search();
+                    match app.current_view() {
+                        View::List => app.apply_list_search(),
+                        View::Article => app.apply_article_search(),
+                        View::Comments => app.apply_search(),
+                    }
                 }
             }
             Some(KeyAction::SearchBackspace) => {
                 app.search_input.pop();
+                if !is_global && matches!(app.current_view(), View::List) {
+                    app.sync_live_list_search();
+                }
             }
             _ if matches!(code, KeyCode::Char(_)) => {
                 if let KeyCode::Char(ch) = code {
                     app.search_input.push(ch);
+                    if !is_global && matches!(app.current_view(), View::List) {
+                        app.sync_live_list_search();
+                    }
                 }
             }
             _ => {}
@@ -535,6 +695,12 @@ fn handle_key(
                 | KeyAction::ToggleNavMode
                 | KeyAction::CycleTheme
                 | KeyAction::ToggleDensity
+                | KeyAction::ToggleSplitPane
+                | KeyAction::PreviewScrollDown
+                | KeyAction::PreviewScrollUp
+                | KeyAction::CopyLink
+                | KeyAction::StartSearch
+                | KeyAction::StartGlobalSearch
                 | KeyAction::CycleFeed
                 | KeyAction::SelectFeed(_)
                 | KeyAction::ToggleHideRead
@@ -568,6 +734,39 @@ fn handle_key(
                 app.status = format!("List density: {}", next.as_str());
             }
         }
+        KeyAction::ToggleSplitPane => {
+            if matches!(app.current_view(), View::List) {
+                let enabled = app.toggle_split_pane();
+                app.status = if enabled {
+                    String::from("Split-pane preview enabled (wide terminals)")
+                } else {
+                    String::from("Split-pane preview disabled")
+                };
+            }
+        }
+        KeyAction::PreviewScrollDown => {
+            if matches!(app.current_view(), View::List) && app.split_pane {
+                app.scroll_preview(3);
+            }
+        }
+        KeyAction::PreviewScrollUp => {
+            if matches!(app.current_view(), View::List) && app.split_pane {
+                app.scroll_preview(-3);
+            }
+        }
+        KeyAction::StartGlobalSearch => {
+            if matches!(app.current_view(), View::List) {
+                app.start_global_search();
+            }
+        }
+        KeyAction::OpenLinkPicker => {
+            if matches!(app.current_view(), View::Comments | View::Article)
+                && !app.open_link_picker()
+            {
+                app.status = String::from("No links found here");
+            }
+        }
+        KeyAction::CopyLink => copy_current_link(app),
         KeyAction::Quit => app.request_quit(),
         KeyAction::Escape => {
             if app.is_help_visible() {
@@ -575,6 +774,12 @@ fn handle_key(
             } else if matches!(app.current_view(), View::Comments | View::Article) {
                 app.return_to_list();
                 app.status = String::from("Ready");
+            } else if app.list_search_query.is_some() {
+                app.clear_list_search();
+                app.status = String::from("Cleared list filter");
+            } else if app.global_search_view {
+                app.leave_global_search_view();
+                app.status = format!("Showing {}", app.feed.label());
             } else if app.bookmarks_view {
                 app.toggle_bookmarks_view();
                 app.status = format!("Showing {}", app.feed.label());
@@ -677,6 +882,9 @@ fn handle_key(
                 if app.bookmarks_view {
                     app.toggle_bookmarks_view();
                 }
+                if app.global_search_view {
+                    app.leave_global_search_view();
+                }
                 activate_feed(app, app.feed.cycle(), stories_tx, prefetch_tx, settings);
             }
         }
@@ -685,6 +893,9 @@ fn handle_key(
                 if let Some(feed) = api::Feed::from_tab_index(index as usize) {
                     if app.bookmarks_view {
                         app.toggle_bookmarks_view();
+                    }
+                    if app.global_search_view {
+                        app.leave_global_search_view();
                     }
                     activate_feed(app, feed, stories_tx, prefetch_tx, settings);
                 }
@@ -728,7 +939,14 @@ fn handle_key(
         }
         KeyAction::OpenComments => {
             if matches!(app.current_view(), View::List) {
-                open_comments(app, comments_tx, settings);
+                if app
+                    .selected_story()
+                    .is_some_and(|s| matches!(s.feed.source(), Some(api::Source::Rss)))
+                {
+                    open_article(app, article_tx, image_tx);
+                } else {
+                    open_comments(app, comments_tx, settings);
+                }
             }
         }
         KeyAction::OpenArticle => {
@@ -768,8 +986,25 @@ fn handle_key(
                 app.toggle_selected_comment_collapsed();
             }
         }
+        KeyAction::NextRootComment => {
+            if matches!(app.current_view(), View::Comments) && !app.next_root_comment() {
+                app.status = String::from("Already at last top-level comment");
+            }
+        }
+        KeyAction::PrevRootComment => {
+            if matches!(app.current_view(), View::Comments) && !app.prev_root_comment() {
+                app.status = String::from("Already at first top-level comment");
+            }
+        }
+        KeyAction::ParentComment => {
+            if matches!(app.current_view(), View::Comments) && !app.jump_to_parent_comment() {
+                app.status = String::from("Already at top-level comment");
+            }
+        }
         KeyAction::StartSearch => {
-            if matches!(app.current_view(), View::Comments) {
+            if matches!(app.current_view(), View::List) {
+                app.start_list_search();
+            } else if matches!(app.current_view(), View::Comments) {
                 app.start_search_mode();
             } else if matches!(app.current_view(), View::Article) {
                 app.start_article_search();
@@ -1277,7 +1512,7 @@ fn open_article_for_story(
 
     if let Some(cached) = app.cached_article(feed, &short_id) {
         let img_count = cached.images.len();
-        app.load_article_content(cached.title, cached.text, cached.images);
+        app.load_article_full(cached.title, cached.text, cached.images, cached.links);
         if img_count > 0 && app.images_enabled {
             start_article_image_fetches(app, image_tx);
         }
@@ -1378,7 +1613,12 @@ fn apply_article_load_results(
                     Ok(article) => {
                         let img_count = article.images.len();
                         app.cache_article(loaded.feed, loaded.short_id, article.clone());
-                        app.load_article_content(article.title, article.text, article.images);
+                        app.load_article_full(
+                            article.title,
+                            article.text,
+                            article.images,
+                            article.links,
+                        );
                         if img_count > 0 && app.images_enabled {
                             start_article_image_fetches(app, image_tx);
                         }
@@ -1464,6 +1704,7 @@ fn persist_state(app: &App) -> Result<()> {
         read_stories: app.read_history(),
         bookmarks: app.bookmarks.clone(),
         list_density: app.list_density,
+        split_pane: app.split_pane,
     })
 }
 
@@ -1639,4 +1880,233 @@ fn open_comment_permalink(app: &mut App) {
         "Opened comment permalink",
         "Error opening comment permalink",
     );
+}
+
+fn copy_current_link(app: &mut App) {
+    match app.current_view() {
+        View::Comments => {
+            let Some(story) = story_for_open(app).cloned() else {
+                app.status = String::from("No story selected");
+                return;
+            };
+            let Some(comment) = app.comments.get(app.comment_selected) else {
+                app.status = String::from("No comment selected");
+                return;
+            };
+            let url = api::comment_permalink_url(story.feed, &story.short_id, &comment.short_id);
+            copy_url_to_clipboard(app, &url, "comment permalink");
+        }
+        View::Article | View::List => {
+            let Some(story) = story_for_open(app).cloned() else {
+                app.status = String::from("No story selected");
+                return;
+            };
+            let url = if !story.url.is_empty() {
+                story.url
+            } else {
+                story.comments_url
+            };
+            if url.is_empty() {
+                app.status = String::from("No URL available to copy");
+                return;
+            }
+            copy_url_to_clipboard(app, &url, "story URL");
+        }
+    }
+}
+
+fn copy_url_to_clipboard(app: &mut App, url: &str, label: &str) {
+    let in_tmux = std::env::var("TMUX").is_ok_and(|v| !v.is_empty());
+    let seq = osc52_clipboard_sequence(url, in_tmux);
+    let mut stdout = io::stdout();
+    match stdout
+        .write_all(seq.as_bytes())
+        .and_then(|_| stdout.flush())
+    {
+        Ok(()) => {
+            app.status = format!("Copied {label}: {url}");
+        }
+        Err(err) => {
+            app.status = format!("Error copying {label}: {err}");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_mouse(
+    app: &mut App,
+    mouse: MouseEvent,
+    stories_tx: &Sender<StoriesLoadResult>,
+    prefetch_tx: &Sender<StoriesPrefetchResult>,
+    comments_tx: &Sender<CommentsLoadResult>,
+    article_tx: &Sender<ArticleLoadResult>,
+    image_tx: &Sender<ArticleImageLoadResult>,
+    settings: settings::RuntimeSettings,
+) {
+    let over_preview = app
+        .hit_regions
+        .preview_inner
+        .is_some_and(|(px, py, pw, ph)| {
+            mouse.column >= px
+                && mouse.column < px.saturating_add(pw)
+                && mouse.row >= py
+                && mouse.row < py.saturating_add(ph)
+        });
+    match mouse.kind {
+        MouseEventKind::ScrollDown => {
+            if app.is_help_visible() {
+                return;
+            }
+            if app.link_picker_open {
+                app.move_link_picker(1);
+            } else if app.image_lightbox_open && matches!(app.current_view(), View::Article) {
+                app.step_image_lightbox(1);
+            } else if matches!(app.current_view(), View::List) && over_preview {
+                app.scroll_preview(3);
+            } else if matches!(app.current_view(), View::Article) {
+                app.move_selection(3);
+            } else {
+                app.move_selection(1);
+            }
+        }
+        MouseEventKind::ScrollUp => {
+            if app.is_help_visible() {
+                return;
+            }
+            if app.link_picker_open {
+                app.move_link_picker(-1);
+            } else if app.image_lightbox_open && matches!(app.current_view(), View::Article) {
+                app.step_image_lightbox(-1);
+            } else if matches!(app.current_view(), View::List) && over_preview {
+                app.scroll_preview(-3);
+            } else if matches!(app.current_view(), View::Article) {
+                app.move_selection(-3);
+            } else {
+                app.move_selection(-1);
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if app.is_help_visible() {
+                app.toggle_help();
+                return;
+            }
+            if app.link_picker_open {
+                app.close_link_picker();
+                return;
+            }
+            if app.image_lightbox_open && matches!(app.current_view(), View::Article) {
+                app.close_image_lightbox();
+                return;
+            }
+            if !matches!(app.current_view(), View::List) || app.is_search_mode() {
+                return;
+            }
+            // Check top feed tab bar clicks (tabs 1..8 and Saved at index 8)
+            for (idx, region) in app.hit_regions.tab_rects.iter().enumerate() {
+                if let Some((x0, x1, y)) = *region {
+                    if mouse.row == y && mouse.column >= x0 && mouse.column < x1 {
+                        if idx == 8 {
+                            app.leave_global_search_view();
+                            if app.toggle_bookmarks_view() {
+                                app.status = format!("Bookmarks ({} saved)", app.bookmarks.len());
+                            } else {
+                                app.status = format!("Showing {}", app.feed.label());
+                            }
+                        } else if let Some(feed) = api::Feed::from_tab_index(idx) {
+                            if app.bookmarks_view {
+                                app.toggle_bookmarks_view();
+                            }
+                            app.leave_global_search_view();
+                            activate_feed(app, feed, stories_tx, prefetch_tx, settings);
+                        }
+                        return;
+                    }
+                }
+            }
+            // Check story list row clicks (click selects; re-clicking selected row opens comments/article)
+            if let Some((lx, ly, lw, lh)) = app.hit_regions.list_inner {
+                if mouse.column >= lx
+                    && mouse.column < lx.saturating_add(lw)
+                    && mouse.row >= ly
+                    && mouse.row < ly.saturating_add(lh)
+                {
+                    let rows_per_item = match app.list_density {
+                        ListDensity::Compact => 1,
+                        ListDensity::Cozy => 2,
+                    };
+                    let clicked =
+                        app.hit_regions.list_offset + ((mouse.row - ly) as usize) / rows_per_item;
+                    let visible = app.visible_story_count();
+                    if clicked < visible {
+                        if clicked == app.selected {
+                            if app
+                                .selected_story()
+                                .is_some_and(|s| matches!(s.feed.source(), Some(api::Source::Rss)))
+                            {
+                                open_article(app, article_tx, image_tx);
+                            } else {
+                                open_comments(app, comments_tx, settings);
+                            }
+                        } else {
+                            app.selected = clicked;
+                            app.preview_scroll = 0;
+                            app.mark_needs_redraw();
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn start_global_hn_search(app: &mut App, query: String, search_tx: &Sender<GlobalSearchResult>) {
+    app.begin_global_search_fetch(query.clone());
+    let sender = search_tx.clone();
+    thread::spawn(move || {
+        let result = api::search_hn_algolia(&query).map_err(|e| e.to_string());
+        let _ = sender.send(GlobalSearchResult { query, result });
+    });
+}
+
+fn apply_global_search_results(app: &mut App, search_rx: &Receiver<GlobalSearchResult>) {
+    while let Ok(done) = search_rx.try_recv() {
+        match done.result {
+            Ok(stories) => app.apply_global_search_results(done.query, stories),
+            Err(err) => app.fail_global_search(done.query, err),
+        }
+    }
+}
+
+fn apply_preview_results(app: &mut App, preview_rx: &Receiver<PreviewCommentsResult>) {
+    while let Ok(loaded) = preview_rx.try_recv() {
+        app.cache_story_detail(loaded.feed, loaded.short_id, loaded.detail);
+        app.mark_needs_redraw();
+    }
+}
+
+fn open_url_in_article_reader(
+    app: &mut App,
+    label: &str,
+    url: &str,
+    article_tx: &Sender<ArticleLoadResult>,
+    image_tx: &Sender<ArticleImageLoadResult>,
+) {
+    let synthetic = api::Story {
+        short_id: format!("link_{}", url.len()),
+        title: if label.trim().is_empty() {
+            url.to_string()
+        } else {
+            label.to_string()
+        },
+        url: url.to_string(),
+        score: 0,
+        comment_count: 0,
+        tags: Vec::new(),
+        submitter_user: String::new(),
+        comments_url: String::new(),
+        description_plain: String::new(),
+        feed: app.feed,
+    };
+    open_article_for_story(app, synthetic, article_tx, image_tx);
 }

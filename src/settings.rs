@@ -13,6 +13,7 @@ pub struct RuntimeSettings {
     pub theme: config::Theme,
     pub density: config::ListDensity,
     pub images: bool,
+    pub split_pane: bool,
     pub prefetch_max_pages: u32,
     pub hn_progressive_initial_comments: usize,
     pub hn_progressive_step_comments: usize,
@@ -39,6 +40,7 @@ pub fn resolve(
     let mut theme = app.theme;
     let mut density = app.list_density;
     let mut images = app.images_enabled;
+    let mut split_pane = app.split_pane;
     let mut prefetch_max_pages = DEFAULT_PREFETCH_MAX_PAGES;
     let mut hn_progressive_initial_comments = DEFAULT_HN_PROGRESSIVE_INITIAL_COMMENTS;
     let mut hn_progressive_step_comments = DEFAULT_HN_PROGRESSIVE_STEP_COMMENTS;
@@ -85,6 +87,9 @@ pub fn resolve(
             if let Some(cfg_images) = ui.images {
                 images = cfg_images;
             }
+            if let Some(cfg_split) = ui.split_pane {
+                split_pane = cfg_split;
+            }
         }
         if let Some(perf) = cfg.performance.as_ref() {
             if let Some(value) = perf.prefetch_max_pages {
@@ -99,6 +104,17 @@ pub fn resolve(
             if let Some(value) = perf.hn_comments_fetch_concurrency {
                 hn_comments_fetch_concurrency = value.max(1);
             }
+        }
+        if let Some(feeds) = cfg.feeds.as_ref() {
+            let mapped = feeds
+                .iter()
+                .filter(|f| !f.url.trim().is_empty())
+                .map(|f| api::RssFeedSource {
+                    name: f.name.clone(),
+                    url: f.url.clone(),
+                })
+                .collect();
+            api::set_custom_rss_feeds(mapped);
         }
         if let Some(network) = cfg.network.as_ref() {
             if let Some(value) = network.connect_timeout_ms {
@@ -155,6 +171,9 @@ pub fn resolve(
     if let Some(value) = parse_env_bool("PINCER_IMAGES", app) {
         images = value;
     }
+    if let Some(value) = parse_env_bool("PINCER_SPLIT_PANE", app) {
+        split_pane = value;
+    }
     if let Some(value) = parse_env_u32("PINCER_PREFETCH_MAX_PAGES", app) {
         prefetch_max_pages = value.max(1);
     }
@@ -194,6 +213,7 @@ pub fn resolve(
             theme,
             density,
             images,
+            split_pane,
             prefetch_max_pages,
             hn_progressive_initial_comments,
             hn_progressive_step_comments,

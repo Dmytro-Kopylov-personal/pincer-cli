@@ -846,6 +846,7 @@ Environment overrides:
 | `PINCER_THEME` | `dark` / `pincer` / `catppuccin` / `tokyo-night` / `gruvbox` / `light` / `ansi` |
 | `PINCER_DENSITY` | `compact` / `cozy` |
 | `PINCER_IMAGES` | `true` / `false` (inline article images) |
+| `PINCER_SPLIT_PANE` | `true` / `false` (split-pane preview on wide terminals) |
 | `PINCER_PREFETCH_MAX_PAGES` | Background page budget |
 | `PINCER_HN_PROGRESSIVE_INITIAL_COMMENTS` | First progressive chunk |
 | `PINCER_HN_PROGRESSIVE_STEP_COMMENTS` | Later progressive chunks |
@@ -964,6 +965,7 @@ by story key first, falling back to the saved visible index.
 | `read_bookmarks_themes` | Markers, unread filter, bookmarks view, All feed, theme colors. |
 | `ui_highlight` | Comment selection/highlight rendering. |
 | `ux_behavior` | Feed switching, search, navigation behavior. |
+| `ux_power_features` | Subtree folding, root/parent jumps, list `/` filter, split-pane preview, OSC 52 yank. |
 | `visual_flare` | Feed tabs, cozy cards, thread rails, OP badge, rich text, centered article, all 7 themes & ANSI-16 safety. |
 
 Unit tests live beside the code (feed URLs, All-feed merging, article extraction,

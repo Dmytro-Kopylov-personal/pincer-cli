@@ -32,6 +32,9 @@ pub struct PersistedState {
     /// Visual density for the story list view (`compact` or `cozy`).
     #[serde(default)]
     pub list_density: ListDensity,
+    /// Whether the list view opens in split-pane preview mode on wide screens.
+    #[serde(default)]
+    pub split_pane: bool,
 }
 
 pub fn load_state() -> anyhow::Result<Option<PersistedState>> {
@@ -146,6 +149,7 @@ mod tests {
             read_stories: vec!["hn:123".to_string()],
             bookmarks: vec![saved_story()],
             list_density: ListDensity::Cozy,
+            split_pane: true,
         };
         let json = serde_json::to_string(&state).unwrap();
         let parsed: PersistedState = serde_json::from_str(&json).unwrap();

@@ -416,6 +416,7 @@ impl Palette {
             match source {
                 Some(Source::Lobsters) => self.hot,
                 Some(Source::HackerNews) => self.warning,
+                Some(Source::Rss) => self.accent,
                 None => self.success,
             }
         }
@@ -489,6 +490,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         ])
         .split(size);
 
+    app.hit_regions = crate::app::UiHitRegions::default();
     draw_header(f, app, chunks[0], &palette);
     match app.current_view() {
         View::List => draw_list(f, app, chunks[1], &palette),
@@ -499,16 +501,20 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_status(f, app, chunks[2], &palette);
     if matches!(app.current_view(), View::Article)
         && app.image_lightbox_open
+        && !app.link_picker_open
         && !app.is_help_visible()
     {
         draw_image_lightbox(f, app, &palette);
+    }
+    if app.link_picker_open && !app.is_help_visible() {
+        draw_link_picker(f, app, &palette);
     }
     if app.is_help_visible() {
         draw_help_overlay(f, app, &palette);
     }
 }
 
-fn draw_header(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
+fn draw_header(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     if area.height >= 2 {
         let rows = Layout::default()
             .direction(Direction::Vertical)
@@ -524,10 +530,13 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
 fn source_chip_parts(app: &App, palette: &Palette) -> (&'static str, Color) {
     if app.bookmarks_view {
         (" [S] SAVED ", palette.saved)
+    } else if app.global_search_view {
+        (" [H] SEARCH ", palette.warning)
     } else {
         match app.feed.source() {
             Some(Source::Lobsters) => (" [L] LOBSTERS ", palette.hot),
             Some(Source::HackerNews) => (" [H] HN ", palette.warning),
+            Some(Source::Rss) => (" [R] RSS ", palette.accent),
             None => (" [A] ALL ", palette.success),
         }
     }
@@ -541,6 +550,9 @@ fn short_tab_label(feed: Feed, wide: bool) -> &'static str {
             Feed::Newest => "Lobsters New",
             Feed::HnTop => "HN Top",
             Feed::HnNew => "HN New",
+            Feed::HnAsk => "Ask",
+            Feed::HnShow => "Show",
+            Feed::Rss => "RSS",
         }
     } else {
         match feed {
@@ -549,11 +561,14 @@ fn short_tab_label(feed: Feed, wide: bool) -> &'static str {
             Feed::Newest => "New",
             Feed::HnTop => "HN",
             Feed::HnNew => "HN+",
+            Feed::HnAsk => "Ask",
+            Feed::HnShow => "Show",
+            Feed::Rss => "RSS",
         }
     }
 }
 
-fn draw_tab_bar(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
+fn draw_tab_bar(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     let base_style = Style::default().fg(palette.banner_fg).bg(palette.banner_bg);
     let (chip_label, chip_bg) = source_chip_parts(app, palette);
     let chip_width = chip_label.width();
@@ -578,13 +593,17 @@ fn draw_tab_bar(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
 
     let tab_budget = total_width.saturating_sub(chip_width + 1);
     for (i, feed) in TAB_FEEDS.iter().enumerate() {
-        let active = !app.bookmarks_view && app.feed == *feed;
+        let active = !app.bookmarks_view && !app.global_search_view && app.feed == *feed;
         let num = format!("{}", i + 1);
         let name = short_tab_label(*feed, wide_tabs);
         let item_width = 1 + num.width() + 1 + name.width() + 2;
         if left_width + item_width > tab_budget {
             break;
         }
+        let tab_x0 = area.x.saturating_add(left_width as u16);
+        let tab_x1 = tab_x0.saturating_add((item_width - 1) as u16);
+        app.hit_regions.tab_rects[i] = Some((tab_x0, tab_x1, area.y));
+
         if active {
             let tab_bg = palette.source_color(feed.source(), false);
             let active_style = chip_style(app, palette, tab_bg);
@@ -606,13 +625,17 @@ fn draw_tab_bar(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
         left_width += item_width;
     }
 
-    let saved_tab_width = if app.bookmarks.is_empty() { 9 } else { 12 };
+    let saved_label = if app.bookmarks.is_empty() {
+        " Saved ".to_string()
+    } else {
+        format!(" Saved({}) ", app.bookmarks.len())
+    };
+    let saved_tab_width = 2 + saved_label.width();
     if left_width + saved_tab_width <= tab_budget {
-        let saved_label = if app.bookmarks.is_empty() {
-            " Saved ".to_string()
-        } else {
-            format!(" Saved({}) ", app.bookmarks.len())
-        };
+        let tab_x0 = area.x.saturating_add(left_width as u16);
+        let tab_x1 = tab_x0.saturating_add(saved_tab_width as u16);
+        app.hit_regions.tab_rects[8] = Some((tab_x0, tab_x1, area.y));
+
         if app.bookmarks_view {
             let style = chip_style(app, palette, palette.saved);
             left_spans.push(Span::styled(format!(" B{saved_label}"), style));
@@ -629,11 +652,7 @@ fn draw_tab_bar(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
                 Style::default().fg(palette.muted).bg(palette.banner_bg),
             ));
         }
-        left_width += 2 + if app.bookmarks.is_empty() {
-            7
-        } else {
-            format!(" Saved({}) ", app.bookmarks.len()).width()
-        };
+        left_width += saved_tab_width;
     }
 
     let pad = total_width.saturating_sub(left_width + chip_width);
@@ -690,6 +709,26 @@ fn draw_mode_ribbon(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
             "UNREAD",
             Style::default()
                 .fg(palette.success)
+                .bg(palette.ribbon_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if app.split_pane {
+        spans.push(sep.clone());
+        spans.push(Span::styled(
+            "SPLIT",
+            Style::default()
+                .fg(palette.accent)
+                .bg(palette.ribbon_bg)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    if let Some(ref query) = app.list_search_query {
+        spans.push(sep.clone());
+        spans.push(Span::styled(
+            format!("FILTER: {query}"),
+            Style::default()
+                .fg(palette.warning)
                 .bg(palette.ribbon_bg)
                 .add_modifier(Modifier::BOLD),
         ));
@@ -781,14 +820,31 @@ fn draw_compact_banner(f: &mut Frame, app: &App, area: Rect, palette: &Palette) 
     f.render_widget(banner, area);
 }
 
-fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
+fn draw_list(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
+    if app.split_pane && area.width >= 100 {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(46), Constraint::Percentage(54)])
+            .split(area);
+        draw_list_pane(f, app, panes[0], palette);
+        draw_story_preview(f, app, panes[1], palette);
+    } else {
+        draw_list_pane(f, app, area, palette);
+    }
+}
+
+fn draw_list_pane(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     let visible = app.visible_story_indices();
     let unread_filter = if app.hide_read && !app.bookmarks_view {
         " [unread]"
     } else {
         ""
     };
-    let source_accent = palette.source_color(app.feed.source(), app.bookmarks_view);
+    let source_accent = if app.global_search_view {
+        palette.warning
+    } else {
+        palette.source_color(app.feed.source(), app.bookmarks_view)
+    };
     let title_line = if app.bookmarks_view {
         Line::from(vec![
             Span::styled(" pincer ", Style::default().fg(palette.muted)),
@@ -798,6 +854,22 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
                 Style::default()
                     .fg(source_accent)
                     .add_modifier(Modifier::BOLD),
+            ),
+        ])
+    } else if app.global_search_view {
+        let q = app.global_search_query.as_deref().unwrap_or("");
+        Line::from(vec![
+            Span::styled(" pincer ", Style::default().fg(palette.muted)),
+            Span::styled("— ", Style::default().fg(palette.border)),
+            Span::styled(
+                format!("HN Search: \"{q}\""),
+                Style::default()
+                    .fg(source_accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(" ({} results) ", app.visible_story_count()),
+                Style::default().fg(palette.muted),
             ),
         ])
     } else if app.nav_mode == NavMode::Infinite {
@@ -833,7 +905,20 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
     };
 
     if visible.is_empty() {
-        let msg = if app.bookmarks_view {
+        let msg = if app.global_search_view {
+            if app.global_search_loading {
+                format!(
+                    "{} Searching Hacker News for \"{}\"...",
+                    app.spinner_char(),
+                    app.global_search_query.as_deref().unwrap_or("")
+                )
+            } else {
+                "No Hacker News stories matched your query. Press S to search again or Esc to return."
+                    .to_string()
+            }
+        } else if let Some(ref query) = app.list_search_query {
+            format!("No stories match filter \"{query}\". Press Esc to clear filter.")
+        } else if app.bookmarks_view {
             if app.bookmarks.is_empty() {
                 "No bookmarks yet. Press s on a story to save it.".to_string()
             } else {
@@ -841,6 +926,9 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
             }
         } else if app.stories_loading {
             format!("{} Loading stories...", app.spinner_char())
+        } else if app.feed == Feed::Rss && crate::api::custom_rss_feeds().is_empty() {
+            "No custom RSS feeds configured.\n\nAdd a \"feeds\" array to ~/.config/pincer-cli/config.json:\n  \"feeds\": [{ \"name\": \"Rust Blog\", \"url\": \"https://blog.rust-lang.org/feed.xml\" }]"
+                .to_string()
         } else if !app.stories.is_empty() && app.hide_read {
             "All stories are read. Press u to show read stories again.".to_string()
         } else {
@@ -884,6 +972,7 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
     let block = rounded_block(palette)
         .title(title_line)
         .title_bottom(counter_badge);
+    let inner_rect = block.inner(area);
 
     let list = List::new(items)
         .block(block)
@@ -893,6 +982,13 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
     let mut state = ListState::default();
     state.select(Some(selected_idx));
     f.render_stateful_widget(list, area, &mut state);
+    app.hit_regions.list_inner = Some((
+        inner_rect.x,
+        inner_rect.y,
+        inner_rect.width,
+        inner_rect.height,
+    ));
+    app.hit_regions.list_offset = state.offset();
 
     let rows_per_item = match app.list_density {
         ListDensity::Compact => 1,
@@ -921,6 +1017,240 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
     }
 }
 
+fn draw_story_preview(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
+    let block = rounded_block(palette)
+        .title(Line::from(Span::styled(
+            " Preview ",
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(
+            Line::from(Span::styled(
+                " {/} scroll · Enter comments · a article · y copy · w close ",
+                Style::default().fg(palette.muted),
+            ))
+            .right_aligned(),
+        );
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    app.hit_regions.preview_inner = Some((inner.x, inner.y, inner.width, inner.height));
+
+    let Some(story) = app.selected_story() else {
+        let empty =
+            Paragraph::new("Select a story to preview.").style(Style::default().fg(palette.muted));
+        f.render_widget(empty, inner);
+        return;
+    };
+
+    let width = inner.width.saturating_sub(2).max(1) as usize;
+    let mut lines: Vec<Line> = Vec::new();
+
+    // Wrapped headline
+    let title_style = Style::default()
+        .fg(palette.text)
+        .add_modifier(Modifier::BOLD);
+    for wrapped in crate::app::wrap_plain_text(&story.title, width) {
+        lines.push(Line::from(Span::styled(format!(" {wrapped}"), title_style)));
+    }
+
+    // Domain / URL
+    if !story.url.is_empty() {
+        let url_display = if story.url.width() > width {
+            story_domain(&story.url).unwrap_or_else(|| story.url.clone())
+        } else {
+            story.url.clone()
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {url_display}"),
+            Style::default()
+                .fg(palette.link)
+                .add_modifier(Modifier::UNDERLINED),
+        )));
+    }
+    lines.push(Line::from(""));
+
+    // Metadata strip: score · comments · submitter · state
+    let mut meta: Vec<Span> = vec![
+        Span::raw(" "),
+        Span::styled(
+            format!("▲ {}", story.score),
+            palette.score_style(story.score),
+        ),
+        Span::styled(" · ", Style::default().fg(palette.border)),
+        Span::styled(
+            format!("{} comments", story.comment_count),
+            Style::default().fg(if story.comment_count >= 25 {
+                palette.accent
+            } else {
+                palette.muted
+            }),
+        ),
+    ];
+    if !story.submitter_user.is_empty() {
+        meta.push(Span::styled(" · ", Style::default().fg(palette.border)));
+        meta.push(Span::styled(
+            format!("by {}", story.submitter_user),
+            Style::default().fg(palette.muted),
+        ));
+    }
+    if app.is_story_read(story) {
+        meta.push(Span::styled(" · ", Style::default().fg(palette.border)));
+        meta.push(Span::styled("✓ read", Style::default().fg(palette.success)));
+    }
+    if app.is_bookmarked(story) {
+        meta.push(Span::styled(" · ", Style::default().fg(palette.border)));
+        meta.push(Span::styled(
+            "★ saved",
+            Style::default().fg(palette.warning),
+        ));
+    }
+    lines.push(Line::from(meta));
+
+    if !story.tags.is_empty() {
+        let mut tag_spans = vec![Span::raw(" ")];
+        for tag in &story.tags {
+            tag_spans.push(Span::styled(
+                format!("[{tag}] "),
+                Style::default().fg(palette.tag_color(tag)),
+            ));
+        }
+        lines.push(Line::from(tag_spans));
+    }
+
+    lines.push(Line::from(Span::styled(
+        format!(" {}", "─".repeat(width)),
+        Style::default().fg(palette.border),
+    )));
+
+    // Body preview: self-post description -> cached article excerpt -> cached top comments -> quick actions
+    let max_body_lines = inner.height.saturating_sub(lines.len() as u16 + 1) as usize;
+    if !story.description_plain.trim().is_empty() {
+        for wrapped in crate::app::wrap_plain_text(story.description_plain.trim(), width)
+            .into_iter()
+            .take(max_body_lines)
+        {
+            lines.push(Line::from(Span::styled(
+                format!(" {wrapped}"),
+                Style::default().fg(palette.text),
+            )));
+        }
+    } else if let Some(article) = app.cached_article(story.feed, &story.short_id) {
+        lines.push(Line::from(Span::styled(
+            " Cached article preview:",
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for wrapped in crate::app::wrap_plain_text(&article.text, width)
+            .into_iter()
+            .filter(|l| crate::api::parse_article_image_marker(l).is_none())
+            .take(max_body_lines.saturating_sub(1))
+        {
+            lines.push(Line::from(Span::styled(
+                format!(" {wrapped}"),
+                Style::default().fg(palette.text),
+            )));
+        }
+    } else if let Some(detail) = app.cached_story_detail(story.feed, &story.short_id) {
+        lines.push(Line::from(Span::styled(
+            format!(" Cached top comments ({} total):", detail.comments.len()),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )));
+        let mut used = 1usize;
+        for c in detail.comments.iter().filter(|c| !c.is_deleted).take(3) {
+            if used + 2 >= max_body_lines {
+                break;
+            }
+            lines.push(Line::from(vec![
+                Span::raw(" "),
+                Span::styled(
+                    c.commenting_user.clone(),
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(format!(" ({})", c.score), palette.score_style(c.score)),
+            ]));
+            used += 1;
+            for wrapped in crate::app::wrap_plain_text(&c.comment_plain, width)
+                .into_iter()
+                .take(3)
+            {
+                if used >= max_body_lines {
+                    break;
+                }
+                lines.push(Line::from(Span::styled(
+                    format!(" {wrapped}"),
+                    Style::default().fg(palette.muted),
+                )));
+                used += 1;
+            }
+            if used < max_body_lines {
+                lines.push(Line::from(""));
+                used += 1;
+            }
+        }
+    } else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled(
+                " Enter ",
+                Style::default()
+                    .fg(palette.keycap_fg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("Open threaded comments", Style::default().fg(palette.muted)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                " a     ",
+                Style::default()
+                    .fg(palette.keycap_fg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Read article with inline images",
+                Style::default().fg(palette.muted),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                " o / b ",
+                Style::default()
+                    .fg(palette.keycap_fg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Open link / thread in browser",
+                Style::default().fg(palette.muted),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(
+                " y / s ",
+                Style::default()
+                    .fg(palette.keycap_fg)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "Copy URL (OSC 52) / Save bookmark",
+                Style::default().fg(palette.muted),
+            ),
+        ]));
+    }
+
+    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let scroll = app.preview_scroll.min(max_scroll);
+    app.preview_scroll = scroll;
+    f.render_widget(
+        Paragraph::new(lines).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        inner,
+    );
+}
+
 fn build_compact_story_items<'a>(
     app: &'a App,
     visible: &[usize],
@@ -940,6 +1270,7 @@ fn build_compact_story_items<'a>(
             let (token, color) = match s.feed.source() {
                 Some(Source::Lobsters) => ("[L] ", palette.hot),
                 Some(Source::HackerNews) => ("[H] ", palette.warning),
+                Some(Source::Rss) => ("[R] ", palette.accent),
                 None => ("[?] ", palette.muted),
             };
             spans.push(Span::styled(
@@ -1061,6 +1392,7 @@ fn build_cozy_story_items<'a>(
             let (token, color) = match s.feed.source() {
                 Some(Source::Lobsters) => ("[L] ", palette.hot),
                 Some(Source::HackerNews) => ("[H] ", palette.warning),
+                Some(Source::Rss) => ("[R] ", palette.accent),
                 None => ("[?] ", palette.muted),
             };
             line1.push(Span::styled(
@@ -1377,7 +1709,11 @@ fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     f.render_widget(Paragraph::new(visible_lines), content_area);
 
     // Render native/halfblock sliced images inline when no modal overlay is on top.
-    if app.can_render_pixel_images() && !app.image_lightbox_open && !app.is_help_visible() {
+    if app.can_render_pixel_images()
+        && !app.image_lightbox_open
+        && !app.link_picker_open
+        && !app.is_help_visible()
+    {
         for (image_idx, top_y) in visible_images {
             if let Some(ArticleImageState::Loaded {
                 inline: Some(sliced),
@@ -1678,6 +2014,128 @@ fn draw_image_lightbox(f: &mut Frame, app: &mut App, palette: &Palette) {
         Paragraph::new(url_bar).style(Style::default().bg(palette.overlay_bg)),
         footer_slot,
     );
+}
+
+fn draw_link_picker(f: &mut Frame, app: &App, palette: &Palette) {
+    if app.link_picker_links.is_empty() {
+        return;
+    }
+    let area = centered_rect(82, 70, f.area());
+    f.render_widget(Clear, area);
+
+    let total = app.link_picker_links.len();
+    let selected = app.link_picker_selected.min(total.saturating_sub(1));
+
+    let title_line = Line::from(vec![
+        Span::styled(
+            format!(" {} ", app.link_picker_title),
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("({}/{total}) ", selected + 1),
+            Style::default().fg(palette.muted),
+        ),
+    ]);
+
+    let bottom_line = Line::from(vec![
+        Span::styled(
+            " Enter/o ",
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("browser · ", Style::default().fg(palette.muted)),
+        Span::styled(
+            "a ",
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("read in-app · ", Style::default().fg(palette.muted)),
+        Span::styled(
+            "y ",
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("copy · ", Style::default().fg(palette.muted)),
+        Span::styled(
+            "L/Esc ",
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("close ", Style::default().fg(palette.muted)),
+    ])
+    .right_aligned();
+
+    let block = rounded_block(palette)
+        .title(title_line)
+        .title_bottom(bottom_line)
+        .style(Style::default().bg(palette.overlay_bg).fg(palette.text));
+
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let items: Vec<ListItem> = app
+        .link_picker_links
+        .iter()
+        .enumerate()
+        .map(|(i, link)| {
+            let is_sel = i == selected;
+            let num = format!(" {:>2}. ", i + 1);
+            let bar = if is_sel {
+                Span::styled("▎", Style::default().fg(palette.selected_bar))
+            } else {
+                Span::raw(" ")
+            };
+            let label_style = if is_sel {
+                Style::default()
+                    .fg(palette.text)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(palette.text)
+            };
+            let max_url = inner_width.saturating_sub(6);
+            let url_display: String = if link.url.chars().count() > max_url {
+                let trunc: String = link.url.chars().take(max_url.saturating_sub(1)).collect();
+                format!("{trunc}…")
+            } else {
+                link.url.clone()
+            };
+            let line1 = Line::from(vec![
+                bar.clone(),
+                Span::styled(
+                    num,
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(link.label.as_str(), label_style),
+            ]);
+            let line2 = Line::from(vec![
+                bar,
+                Span::raw("     "),
+                Span::styled(
+                    url_display,
+                    Style::default()
+                        .fg(palette.link)
+                        .add_modifier(Modifier::UNDERLINED),
+                ),
+            ]);
+            ListItem::new(vec![line1, line2])
+        })
+        .collect();
+
+    let list = List::new(items)
+        .block(block)
+        .style(Style::default().bg(palette.overlay_bg))
+        .highlight_style(Style::default().bg(palette.selected_bg))
+        .highlight_symbol("");
+
+    let mut state = ListState::default();
+    state.select(Some(selected));
+    f.render_stateful_widget(list, area, &mut state);
 }
 
 /// Renders a single line of comment/article text with lightweight rich styling:
@@ -2218,8 +2676,10 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
         || app.article_loading
         || app.status.starts_with("Loading");
     let is_positive = status_lower.starts_with("saved ")
+        || status_lower.starts_with("copied ")
         || status_lower.starts_with("theme:")
         || status_lower.starts_with("list density:")
+        || status_lower.starts_with("split-pane")
         || status_lower.starts_with("loaded ");
 
     let (state_prefix, state_color) = if is_error {
@@ -2232,10 +2692,13 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
 
     let (source_token, source_color) = if app.bookmarks_view {
         ("SRC:*", palette.saved)
+    } else if app.global_search_view {
+        ("SRC:H", palette.warning)
     } else {
         match app.feed.source() {
             Some(Source::Lobsters) => ("SRC:L", palette.hot),
             Some(Source::HackerNews) => ("SRC:H", palette.warning),
+            Some(Source::Rss) => ("SRC:R", palette.accent),
             None => ("SRC:A", palette.success),
         }
     };
@@ -2274,6 +2737,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
         || app.stories_loading
         || app.background_refreshing
         || app.article_loading
+        || app.global_search_loading
     {
         line1_spans.push(Span::styled(
             format!(" {} ", app.spinner_char()),
@@ -2324,9 +2788,19 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
     let mut hint = String::new();
     let mut line2_spans: Vec<Span> = if app.is_search_mode() {
         hint = "Recovery: Esc cancels search.".to_string();
+        let prompt_badge = if app.is_global_search_input() {
+            "HN SEARCH:"
+        } else {
+            "SEARCH:"
+        };
+        let action_hint = if app.is_global_search_input() {
+            "(Enter search HN, Esc cancel)"
+        } else {
+            "(Enter apply, Esc cancel)"
+        };
         vec![
             Span::styled(
-                "SEARCH:",
+                prompt_badge,
                 Style::default()
                     .fg(palette.chip_fg)
                     .bg(palette.warning)
@@ -2338,11 +2812,19 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
                     .fg(palette.text)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "(Enter apply, Esc cancel)",
-                Style::default().fg(palette.muted),
-            ),
+            Span::styled(action_hint, Style::default().fg(palette.muted)),
         ]
+    } else if app.link_picker_open {
+        build_keycap_spans(
+            &[
+                ("j/k", " move"),
+                ("enter / o", "=browser"),
+                ("a", "=read in-app"),
+                ("y", "=copy URL"),
+                ("L / esc", "=close"),
+            ],
+            palette,
+        )
     } else {
         if app.is_help_visible() {
             hint = "Recovery: Press ? or Esc to close help.".to_string();
@@ -2357,11 +2839,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
             View::List => build_keycap_spans(
                 &[
                     ("j/k", " move"),
-                    ("enter", "=comments"),
+                    ("enter", "=open"),
                     ("a", "=article"),
-                    ("s", "=save"),
-                    ("v", "=view"),
-                    ("T", "=theme"),
+                    ("/", "=filter"),
+                    ("S", "=HN search"),
+                    ("w", "=split"),
+                    ("y", "=copy"),
                     ("[ ] pgup/pgdn", "=page"),
                     ("r F5", "=refresh"),
                     ("? F1", "=help"),
@@ -2371,13 +2854,14 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
             View::Comments => build_keycap_spans(
                 &[
                     ("j/k", " move"),
-                    ("[ ] pgup/pgdn", "=page"),
+                    ("J/K", "=root"),
+                    ("P", "=parent"),
+                    ("z", "=fold"),
+                    ("L", "=links"),
                     ("/", "=search"),
-                    ("n", "=next match"),
-                    ("H", "=high-score"),
-                    ("z", "=collapse"),
-                    ("T", "=theme"),
-                    ("c", "=permalink"),
+                    ("n", "=next"),
+                    ("H", "=top"),
+                    ("y", "=copy"),
                     ("esc", "=back"),
                 ],
                 palette,
@@ -2401,6 +2885,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
                             ("n", " next"),
                             ("i", "=images"),
                             ("I", "=toggle imgs"),
+                            ("L", "=links"),
                             ("pgup/pgdn", "=page"),
                             ("o", "=browser"),
                             ("T", "=theme"),
@@ -2487,34 +2972,33 @@ fn draw_help_overlay(f: &mut Frame, app: &App, palette: &Palette) {
 
     let left_lines = vec![
         help_section("Story List", palette),
-        help_row("j/k, ↑/↓", "Move selection", palette),
-        help_row("g/G, Home/End", "Jump to top / bottom", palette),
-        help_row("1-5, Tab", "Jump or cycle feeds", palette),
+        help_row("j/k, ↑/↓, wheel", "Move selection / scroll", palette),
+        help_row("1-8, Tab, click", "All/Lobsters/HN/Ask/Show/RSS", palette),
+        help_row("/ (F3) / S", "Filter list / Global HN search", palette),
         help_row("[ / ], PgUp/Dn", "Previous / next page", palette),
-        help_row("Enter", "Open threaded comments", palette),
-        help_row("a", "Open in-terminal article", palette),
+        help_row("Enter / click", "Open comments (or RSS article)", palette),
+        help_row("a", "Open article (HTML/PDF/images)", palette),
         help_row("s / B", "Save bookmark / Saved view", palette),
-        help_row("u", "Hide / show read stories", palette),
-        help_row("v", "Toggle compact / cozy cards", palette),
-        help_row("o / b", "Open link / thread in browser", palette),
+        help_row("u / v / w", "Unread / cozy / split-pane", palette),
+        help_row("{ / } / wheel", "Scroll split-pane preview", palette),
+        help_row("o / b / y", "Open link / thread / copy URL", palette),
         help_row("r / F5", "Refresh current view", palette),
     ];
 
     let right_lines = vec![
         help_section("Comments & Article", palette),
         help_row("/ (F3) / n (F4)", "Search / next match", palette),
+        help_row("z", "Fold / unfold reply subtree", palette),
+        help_row("J / K / P", "Next root / prev root / parent", palette),
         help_row("H", "Jump to high-score comment", palette),
-        help_row("z", "Collapse / expand comment", palette),
-        help_row("c", "Open comment permalink", palette),
-        help_row("Space / PgDn", "Page down in article", palette),
+        help_row("L", "Open inline link picker", palette),
+        help_row("c / y", "Open / copy comment permalink", palette),
         help_row("i / I", "Image lightbox / toggle imgs", palette),
-        help_row("Esc / Backspace", "Return to story list", palette),
+        help_row("Esc / Backspace", "Clear filter / return to list", palette),
         Line::from(""),
         help_section("Appearance & Global", palette),
         help_row("T", "Cycle color theme live", palette),
-        help_row("m", "Toggle paged / infinite mode", palette),
-        help_row("p", "Toggle frame/load profiling", palette),
-        help_row("? / F1 / q", "Toggle help / Quit", palette),
+        help_row("m / p / ? / q", "Mode / profile / help / quit", palette),
     ];
 
     let panel_style = Style::default().bg(palette.overlay_bg);

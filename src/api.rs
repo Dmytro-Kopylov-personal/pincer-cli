@@ -1,6 +1,8 @@
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::io::{Read, Write};
+use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::thread;
@@ -11,10 +13,14 @@ const USER_AGENT: &str =
 const HN_PAGE_SIZE: usize = 25;
 /// Upper bound for article HTML downloads; anything larger is refused.
 const MAX_ARTICLE_HTML_BYTES: usize = 5 * 1024 * 1024;
+/// Upper bound for PDF downloads for in-terminal text extraction.
+const MAX_ARTICLE_PDF_BYTES: usize = 15 * 1024 * 1024;
 /// Upper bound for a single article image download.
 const MAX_ARTICLE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Maximum number of images extracted per article.
 pub const MAX_ARTICLE_IMAGES: usize = 8;
+/// Maximum number of links surfaced in the inline link picker.
+pub const MAX_PICKER_LINKS: usize = 40;
 /// Sentinel prefix placed on its own line in extracted article text to mark
 /// where an inline image belongs.
 pub const ARTICLE_IMAGE_MARKER_PREFIX: &str = "[[PINCER_IMG:";
@@ -22,6 +28,27 @@ pub const ARTICLE_IMAGE_MARKER_PREFIX: &str = "[[PINCER_IMG:";
 /// unreadable (paywall, JavaScript-only site, or a non-article page).
 const MIN_ARTICLE_TEXT_CHARS: usize = 40;
 static HTTP_CLIENT: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
+static CUSTOM_RSS_FEEDS: Mutex<Vec<RssFeedSource>> = Mutex::new(Vec::new());
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RssFeedSource {
+    pub name: String,
+    pub url: String,
+}
+
+pub fn set_custom_rss_feeds(feeds: Vec<RssFeedSource>) {
+    if let Ok(mut guard) = CUSTOM_RSS_FEEDS.lock() {
+        *guard = feeds;
+    }
+}
+
+#[must_use]
+pub fn custom_rss_feeds() -> Vec<RssFeedSource> {
+    CUSTOM_RSS_FEEDS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default()
+}
 static API_RUNTIME_CONFIG: Mutex<ApiRuntimeConfig> = Mutex::new(ApiRuntimeConfig {
     connect_timeout_ms: 5_000,
     request_timeout_ms: 12_000,
@@ -121,12 +148,58 @@ pub struct ArticleImage {
     pub alt: String,
 }
 
-/// The readable body of a linked news article, extracted from its HTML page.
+/// A link extracted from an article or comment for the inline link picker (`L`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArticleLink {
+    pub url: String,
+    pub label: String,
+}
+
+/// The readable body of a linked news article, extracted from its HTML page or PDF.
 #[derive(Debug, Clone)]
 pub struct ArticleText {
     pub title: String,
     pub text: String,
     pub images: Vec<ArticleImage>,
+    pub links: Vec<ArticleLink>,
+}
+
+/// Extracts deduplicated HTTP(S) URLs from plain text (comments or articles).
+#[must_use]
+pub fn extract_web_urls(text: &str) -> Vec<ArticleLink> {
+    let mut links = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut rest = text;
+    while !rest.is_empty() && links.len() < MAX_PICKER_LINKS {
+        let next_http = rest.find("http://");
+        let next_https = rest.find("https://");
+        let Some(pos) = (match (next_http, next_https) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }) else {
+            break;
+        };
+        let from_url = &rest[pos..];
+        let end = from_url
+            .find(|ch: char| ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '\''))
+            .unwrap_or(from_url.len());
+        let raw = from_url[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
+        if is_web_url(raw) && seen.insert(raw.to_string()) {
+            let label = url::Url::parse(raw)
+                .ok()
+                .and_then(|u| {
+                    u.host_str()
+                        .map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())
+                })
+                .unwrap_or_else(|| raw.to_string());
+            links.push(ArticleLink {
+                url: raw.to_string(),
+                label,
+            });
+        }
+        rest = &from_url[end.max(1)..];
+    }
+    links
 }
 
 /// Parses an inline image marker line (`[[PINCER_IMG:N]]`) produced during
@@ -139,30 +212,38 @@ pub fn parse_article_image_marker(line: &str) -> Option<usize> {
     digits.parse::<usize>().ok()
 }
 
-/// Fetches a linked story URL and extracts the readable article body.
+/// Fetches a linked story URL and extracts the readable article body (HTML,
+/// plain text, or PDF text extraction).
 ///
 /// Transport errors (timeouts, HTTP status, network hiccups) are retried per
-/// the runtime config; unsupported content types (such as PDFs or images) and
-/// extraction failures are not retried since they fail deterministically.
+/// the runtime config; unsupported binary types and extraction failures are not
+/// retried since they fail deterministically.
 pub fn fetch_article(url: &str) -> anyhow::Result<ArticleText> {
-    validate_article_url_extension(url)?;
-    let fetched = fetch_article_payload_with_retry(url)?;
-    if fetched.is_plain_text {
-        return extract_plain_article_text(&fetched.body);
+    if is_pdf_url(url) {
+        return fetch_and_extract_pdf(url);
     }
-    extract_article_text(&fetched.body, url)
+    validate_article_url_extension(url)?;
+    match fetch_article_payload_with_retry(url)? {
+        FetchedArticlePayload::Html(html) => extract_article_text(&html, url),
+        FetchedArticlePayload::PlainText(text) => extract_plain_article_text(&text),
+        FetchedArticlePayload::Pdf(bytes) => extract_pdf_text(&bytes, url),
+    }
 }
 
-/// Fast-fails on URLs whose path obviously points to a non-HTML binary asset
-/// (PDF, images, archives, media) so we never waste bandwidth downloading them.
+fn is_pdf_url(raw_url: &str) -> bool {
+    url::Url::parse(raw_url)
+        .map(|u| u.path().to_ascii_lowercase().ends_with(".pdf"))
+        .unwrap_or(false)
+}
+
+/// Fast-fails on URLs whose path obviously points to a non-previewable binary
+/// asset (images, archives, audio/video) so we never waste bandwidth fetching them.
+/// PDFs are handled separately by `fetch_and_extract_pdf`.
 pub fn validate_article_url_extension(raw_url: &str) -> anyhow::Result<()> {
     let Ok(parsed) = url::Url::parse(raw_url) else {
         return Ok(());
     };
     let path = parsed.path().to_ascii_lowercase();
-    if path.ends_with(".pdf") {
-        anyhow::bail!("PDF documents cannot be previewed in the terminal");
-    }
     const BINARY_EXTS: &[&str] = &[
         ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".ico", ".bmp", ".mp4", ".webm", ".mov",
         ".mp3", ".wav", ".ogg", ".flac", ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z",
@@ -174,12 +255,20 @@ pub fn validate_article_url_extension(raw_url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Classification of an HTTP `Content-Type` header for the article reader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArticleContentKind {
+    Html,
+    PlainText,
+    Pdf,
+}
+
 /// Validates an HTTP `Content-Type` header for the in-terminal article reader.
-/// Returns `Ok(true)` for `text/plain`, `Ok(false)` for HTML/XML/missing header,
-/// and `Err` for non-text media types such as PDFs, images, audio, video, or archives.
-pub fn validate_article_content_type(content_type: Option<&str>) -> anyhow::Result<bool> {
+pub fn validate_article_content_type(
+    content_type: Option<&str>,
+) -> anyhow::Result<ArticleContentKind> {
     let Some(raw) = content_type else {
-        return Ok(false);
+        return Ok(ArticleContentKind::Html);
     };
     let mime = raw
         .split(';')
@@ -188,20 +277,20 @@ pub fn validate_article_content_type(content_type: Option<&str>) -> anyhow::Resu
         .trim()
         .to_ascii_lowercase();
     if mime.is_empty() {
-        return Ok(false);
+        return Ok(ArticleContentKind::Html);
     }
     if mime == "application/pdf" || mime == "application/x-pdf" {
-        anyhow::bail!("PDF documents cannot be previewed in the terminal");
+        return Ok(ArticleContentKind::Pdf);
     }
     if mime == "text/plain" {
-        return Ok(true);
+        return Ok(ArticleContentKind::PlainText);
     }
     if matches!(
         mime.as_str(),
         "text/html" | "application/xhtml+xml" | "application/xml" | "text/xml"
     ) || mime.starts_with("text/")
     {
-        return Ok(false);
+        return Ok(ArticleContentKind::Html);
     }
     anyhow::bail!("unsupported content type ({mime}) cannot be previewed in the terminal");
 }
@@ -271,11 +360,275 @@ fn extract_plain_article_text(raw: &str) -> anyhow::Result<ArticleText> {
     if text.chars().count() < MIN_ARTICLE_TEXT_CHARS {
         anyhow::bail!("no readable article content found");
     }
+    let links = extract_web_urls(&text);
     Ok(ArticleText {
         title: String::new(),
         text,
         images: Vec::new(),
+        links,
     })
+}
+
+fn fetch_and_extract_pdf(url: &str) -> anyhow::Result<ArticleText> {
+    let client = http_client()?;
+    let resp = client.get(url).send()?.error_for_status()?;
+    if let Some(len) = resp.content_length() {
+        if len > MAX_ARTICLE_PDF_BYTES as u64 {
+            anyhow::bail!("PDF is too large to preview in the terminal (press o for browser)");
+        }
+    }
+    let mut bytes = Vec::new();
+    resp.take((MAX_ARTICLE_PDF_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ARTICLE_PDF_BYTES {
+        anyhow::bail!("PDF is too large to preview in the terminal (press o for browser)");
+    }
+    extract_pdf_text(&bytes, url)
+}
+
+/// Extracts readable text from raw PDF bytes. Prefers `pdftotext` (poppler) if
+/// available on `$PATH`, and falls back to a built-in pure-Rust FlateDecode +
+/// PDF text-operator extractor so papers still render without external tools.
+pub fn extract_pdf_text(bytes: &[u8], url: &str) -> anyhow::Result<ArticleText> {
+    let trimmed = bytes
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map(|i| &bytes[i..])
+        .unwrap_or(bytes);
+    if !trimmed.starts_with(b"%PDF-") {
+        anyhow::bail!("not a valid PDF document");
+    }
+
+    let raw_text = extract_pdf_via_pdftotext(bytes)
+        .filter(|s| s.chars().count() >= MIN_ARTICLE_TEXT_CHARS)
+        .unwrap_or_else(|| extract_pdf_pure_rust(bytes));
+
+    let cleaned = normalize_pdf_text(&raw_text);
+    if cleaned.chars().count() < MIN_ARTICLE_TEXT_CHARS {
+        anyhow::bail!(
+            "PDF contains no extractable text (scanned or custom-encoded PDF — press o for browser)"
+        );
+    }
+    let title = url::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.path_segments()
+                .and_then(|mut s| s.next_back())
+                .filter(|seg| !seg.is_empty())
+                .map(|seg| seg.to_string())
+        })
+        .unwrap_or_else(|| "PDF Document".to_string());
+    let links = extract_web_urls(&cleaned);
+    Ok(ArticleText {
+        title,
+        text: cleaned,
+        images: Vec::new(),
+        links,
+    })
+}
+
+fn extract_pdf_via_pdftotext(bytes: &[u8]) -> Option<String> {
+    let mut child = Command::new("pdftotext")
+        .args(["-layout", "-nopgbrk", "-", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(bytes);
+    }
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Lightweight pure-Rust fallback PDF text extractor: scans content streams
+/// (both uncompressed and `/FlateDecode` zlib/deflate) and decodes text
+/// strings inside `BT ... ET` blocks (`Tj`/`TJ`/`'`/`"`).
+fn extract_pdf_pure_rust(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let Some(rel_start) = find_subslice(&bytes[pos..], b"stream") else {
+            break;
+        };
+        let mut data_start = pos + rel_start + 6;
+        if bytes.get(data_start) == Some(&b'\r') {
+            data_start += 1;
+        }
+        if bytes.get(data_start) == Some(&b'\n') {
+            data_start += 1;
+        } else {
+            pos = data_start;
+            continue;
+        }
+        let Some(rel_end) = find_subslice(&bytes[data_start..], b"endstream") else {
+            break;
+        };
+        let stream_slice = &bytes[data_start..data_start + rel_end];
+        pos = data_start + rel_end + 9;
+
+        let decoded_buf;
+        let content: &[u8] = if let Some(inflated) = try_inflate_pdf_stream(stream_slice) {
+            decoded_buf = inflated;
+            &decoded_buf
+        } else {
+            stream_slice
+        };
+
+        if find_subslice(content, b"BT").is_some() {
+            extract_text_operators(content, &mut out);
+        }
+    }
+    if out.is_empty() && find_subslice(bytes, b"BT").is_some() {
+        extract_text_operators(bytes, &mut out);
+    }
+    out
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn try_inflate_pdf_stream(raw: &[u8]) -> Option<Vec<u8>> {
+    const MAX_STREAM_OUT: u64 = 4 * 1024 * 1024;
+    let mut out = Vec::new();
+    if ZlibDecoder::new(raw)
+        .take(MAX_STREAM_OUT)
+        .read_to_end(&mut out)
+        .is_ok()
+        && !out.is_empty()
+    {
+        return Some(out);
+    }
+    out.clear();
+    if DeflateDecoder::new(raw)
+        .take(MAX_STREAM_OUT)
+        .read_to_end(&mut out)
+        .is_ok()
+        && !out.is_empty()
+    {
+        return Some(out);
+    }
+    None
+}
+
+fn extract_text_operators(content: &[u8], out: &mut String) {
+    let mut i = 0usize;
+    let mut in_text = false;
+    while i < content.len() {
+        if !in_text {
+            if content[i..].starts_with(b"BT")
+                && (i == 0 || content[i - 1].is_ascii_whitespace())
+                && content.get(i + 2).is_none_or(u8::is_ascii_whitespace)
+            {
+                in_text = true;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if content[i..].starts_with(b"ET")
+            && (i == 0 || content[i - 1].is_ascii_whitespace())
+            && content.get(i + 2).is_none_or(u8::is_ascii_whitespace)
+        {
+            in_text = false;
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            i += 2;
+            continue;
+        }
+        if content[i] == b'(' {
+            let (s, next_i) = parse_pdf_literal_string(content, i + 1);
+            out.push_str(&s);
+            i = next_i;
+            continue;
+        }
+        if content[i..].starts_with(b"Td")
+            || content[i..].starts_with(b"TD")
+            || content[i..].starts_with(b"T*")
+        {
+            if !out.ends_with('\n') && !out.ends_with(' ') {
+                out.push(' ');
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn parse_pdf_literal_string(bytes: &[u8], mut i: usize) -> (String, usize) {
+    let mut s = String::new();
+    let mut depth = 1usize;
+    while i < bytes.len() && depth > 0 {
+        let b = bytes[i];
+        i += 1;
+        if b == b'\\' && i < bytes.len() {
+            let esc = bytes[i];
+            i += 1;
+            match esc {
+                b'n' | b'r' => s.push('\n'),
+                b't' => s.push(' '),
+                b'(' | b')' | b'\\' => s.push(esc as char),
+                b'0'..=b'7' => {
+                    let mut val = (esc - b'0') as u32;
+                    for _ in 0..2 {
+                        if let Some(&d @ b'0'..=b'7') = bytes.get(i) {
+                            val = val * 8 + (d - b'0') as u32;
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some(ch) = char::from_u32(val) {
+                        if !ch.is_control() || ch == '\n' {
+                            s.push(ch);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if b == b'(' {
+            depth += 1;
+            s.push('(');
+        } else if b == b')' {
+            depth -= 1;
+            if depth > 0 {
+                s.push(')');
+            }
+        } else if (0x20..0x7f).contains(&b) || b >= 0xa0 {
+            s.push(b as char);
+        }
+    }
+    (s, i)
+}
+
+fn normalize_pdf_text(raw: &str) -> String {
+    let sanitized = sanitize_terminal_text(raw);
+    let mut lines: Vec<String> = Vec::new();
+    let mut blank_run = 0usize;
+    for line in sanitized.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !lines.is_empty() {
+                lines.push(String::new());
+            }
+        } else {
+            blank_run = 0;
+            lines.push(trimmed.to_string());
+        }
+    }
+    lines.join("\n").trim().to_string()
 }
 
 fn resolve_previewable_image_url(raw_src: &str, base_url: &str) -> Option<String> {
@@ -309,15 +662,50 @@ fn is_tiny_pixel_attr(val: Option<String>) -> bool {
     digits.parse::<u32>().is_ok_and(|n| n < 24)
 }
 
-/// Extracts raster images from `dom_smoothie`'s cleaned HTML and replaces each
-/// kept `<img>` with an inline sentinel marker so images render in-place.
+/// Extracts raster images AND inline hyperlinks from `dom_smoothie`'s cleaned
+/// HTML, replacing each kept `<img>` with a sentinel marker.
 fn extract_images_and_marked_text(
     content_html: &str,
     fallback_text: &str,
     lead_image: Option<&str>,
     base_url: &str,
-) -> (String, Vec<ArticleImage>) {
+) -> (String, Vec<ArticleImage>, Vec<ArticleLink>) {
     let doc = dom_smoothie::dom_query::Document::from(content_html);
+    let mut links: Vec<ArticleLink> = Vec::new();
+    let mut seen_links: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for a in doc.select("a[href]").iter() {
+        if links.len() >= MAX_PICKER_LINKS {
+            break;
+        }
+        let Some(href) = a.attr("href") else {
+            continue;
+        };
+        let resolved = if let Ok(base) = url::Url::parse(base_url) {
+            base.join(href.trim()).ok().map(|u| u.to_string())
+        } else {
+            Some(href.trim().to_string())
+        };
+        let Some(url) = resolved.filter(|u| is_web_url(u)) else {
+            continue;
+        };
+        if !seen_links.insert(url.clone()) {
+            continue;
+        }
+        let raw_label = sanitize_terminal_text(&a.text()).trim().to_string();
+        let label = if raw_label.is_empty() {
+            url::Url::parse(&url)
+                .ok()
+                .and_then(|u| {
+                    u.host_str()
+                        .map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())
+                })
+                .unwrap_or_else(|| url.clone())
+        } else {
+            raw_label.chars().take(72).collect()
+        };
+        links.push(ArticleLink { url, label });
+    }
+
     let mut images: Vec<ArticleImage> = Vec::new();
     let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
 
@@ -381,7 +769,11 @@ fn extract_images_and_marked_text(
         }
     }
 
-    (body, images)
+    if links.is_empty() {
+        links = extract_web_urls(&body);
+    }
+
+    (body, images, links)
 }
 
 /// Downloads and decodes a single raster image for the article reader.
@@ -450,7 +842,7 @@ pub fn extract_article_text(html: &str, url: &str) -> anyhow::Result<ArticleText
         .parse()
         .map_err(|err| anyhow::anyhow!("article extraction failed: {err}"))?;
     let title = sanitize_terminal_text(&article.title).trim().to_string();
-    let (mut text, images) = extract_images_and_marked_text(
+    let (mut text, images, links) = extract_images_and_marked_text(
         &article.content,
         &article.text_content,
         article.image.as_deref(),
@@ -491,12 +883,14 @@ pub fn extract_article_text(html: &str, url: &str) -> anyhow::Result<ArticleText
         title,
         text,
         images,
+        links,
     })
 }
 
-struct FetchedArticlePayload {
-    body: String,
-    is_plain_text: bool,
+enum FetchedArticlePayload {
+    Html(String),
+    PlainText(String),
+    Pdf(Vec<u8>),
 }
 
 fn fetch_article_payload_with_retry(url: &str) -> anyhow::Result<FetchedArticlePayload> {
@@ -513,28 +907,36 @@ fn fetch_article_payload_with_retry(url: &str) -> anyhow::Result<FetchedArticleP
                         .headers()
                         .get(reqwest::header::CONTENT_TYPE)
                         .and_then(|v| v.to_str().ok());
-                    // Unsupported media types (PDF, images, archives, etc.) fail
-                    // deterministically — return immediately without retrying.
-                    let is_plain_text = validate_article_content_type(content_type)?;
+                    let kind = validate_article_content_type(content_type)?;
+                    let max_bytes = if kind == ArticleContentKind::Pdf {
+                        MAX_ARTICLE_PDF_BYTES
+                    } else {
+                        MAX_ARTICLE_HTML_BYTES
+                    };
 
                     if let Some(len) = ok.content_length() {
-                        if len > MAX_ARTICLE_HTML_BYTES as u64 {
+                        if len > max_bytes as u64 {
                             anyhow::bail!("article page is too large to fetch");
                         }
                     }
 
                     let mut bytes = Vec::new();
-                    let mut limited = ok.take((MAX_ARTICLE_HTML_BYTES + 1) as u64);
+                    let mut limited = ok.take((max_bytes + 1) as u64);
                     match limited.read_to_end(&mut bytes) {
                         Ok(_) => {
-                            if bytes.len() > MAX_ARTICLE_HTML_BYTES {
+                            if bytes.len() > max_bytes {
                                 anyhow::bail!("article page is too large to fetch");
+                            }
+                            if kind == ArticleContentKind::Pdf || bytes.starts_with(b"%PDF-") {
+                                return Ok(FetchedArticlePayload::Pdf(bytes));
                             }
                             validate_raw_article_bytes(&bytes)?;
                             let body = String::from_utf8_lossy(&bytes).into_owned();
-                            return Ok(FetchedArticlePayload {
-                                body,
-                                is_plain_text,
+                            return Ok(match kind {
+                                ArticleContentKind::PlainText => {
+                                    FetchedArticlePayload::PlainText(body)
+                                }
+                                _ => FetchedArticlePayload::Html(body),
                             });
                         }
                         Err(e) => last_error = Some(e.into()),
@@ -566,6 +968,7 @@ pub fn comment_permalink_url(feed: Feed, story_short_id: &str, comment_short_id:
         Some(Source::Lobsters) => {
             format!("https://lobste.rs/s/{story_short_id}#c_{comment_short_id}")
         }
+        Some(Source::Rss) => String::new(),
     }
 }
 
@@ -578,6 +981,7 @@ pub fn story_key(feed: Feed, short_id: &str) -> String {
     let source = match feed.source() {
         Some(Source::Lobsters) => "lobsters",
         Some(Source::HackerNews) => "hn",
+        Some(Source::Rss) => "rss",
         None => "all",
     };
     format!("{source}:{short_id}")
@@ -602,21 +1006,29 @@ pub enum Feed {
     Newest,
     HnTop,
     HnNew,
+    HnAsk,
+    HnShow,
+    /// Custom user-configured RSS / Atom feeds (`config.json` `feeds`).
+    Rss,
 }
 
-/// Feed order used by the numbered list-view tabs (`1`-`5`).
-pub const TAB_FEEDS: [Feed; 5] = [
+/// Feed order used by the numbered list-view tabs (`1`-`8`).
+pub const TAB_FEEDS: [Feed; 8] = [
     Feed::All,
     Feed::Hottest,
     Feed::Newest,
     Feed::HnTop,
     Feed::HnNew,
+    Feed::HnAsk,
+    Feed::HnShow,
+    Feed::Rss,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Lobsters,
     HackerNews,
+    Rss,
 }
 
 impl Feed {
@@ -625,7 +1037,8 @@ impl Feed {
         match self {
             Feed::All => None,
             Feed::Hottest | Feed::Newest => Some(Source::Lobsters),
-            Feed::HnTop | Feed::HnNew => Some(Source::HackerNews),
+            Feed::HnTop | Feed::HnNew | Feed::HnAsk | Feed::HnShow => Some(Source::HackerNews),
+            Feed::Rss => Some(Source::Rss),
         }
     }
 
@@ -635,11 +1048,13 @@ impl Feed {
 
     pub fn endpoint(&self) -> &'static str {
         match self {
-            Feed::All => "",
+            Feed::All | Feed::Rss => "",
             Feed::Hottest => "hottest",
             Feed::Newest => "newest",
             Feed::HnTop => "topstories",
             Feed::HnNew => "newstories",
+            Feed::HnAsk => "askstories",
+            Feed::HnShow => "showstories",
         }
     }
 
@@ -650,6 +1065,9 @@ impl Feed {
             Feed::Newest => "Lobsters: Newest",
             Feed::HnTop => "HN: Top",
             Feed::HnNew => "HN: New",
+            Feed::HnAsk => "HN: Ask",
+            Feed::HnShow => "HN: Show",
+            Feed::Rss => "Custom RSS",
         }
     }
 
@@ -659,7 +1077,10 @@ impl Feed {
             Feed::Hottest => Feed::Newest,
             Feed::Newest => Feed::HnTop,
             Feed::HnTop => Feed::HnNew,
-            Feed::HnNew => Feed::All,
+            Feed::HnNew => Feed::HnAsk,
+            Feed::HnAsk => Feed::HnShow,
+            Feed::HnShow => Feed::Rss,
+            Feed::Rss => Feed::All,
         }
     }
 
@@ -679,6 +1100,9 @@ impl Feed {
             Feed::Newest => "newest",
             Feed::HnTop => "hn-top",
             Feed::HnNew => "hn-new",
+            Feed::HnAsk => "hn-ask",
+            Feed::HnShow => "hn-show",
+            Feed::Rss => "rss",
         }
     }
 }
@@ -693,8 +1117,11 @@ impl FromStr for Feed {
             "newest" | "lobsters-newest" | "lobsters:newest" => Ok(Self::Newest),
             "hn-top" | "hntop" | "top" | "topstories" | "hn:top" => Ok(Self::HnTop),
             "hn-new" | "hnnew" | "new" | "newstories" | "hn:new" => Ok(Self::HnNew),
+            "hn-ask" | "hnask" | "ask" | "askstories" | "hn:ask" => Ok(Self::HnAsk),
+            "hn-show" | "hnshow" | "show" | "showstories" | "hn:show" => Ok(Self::HnShow),
+            "rss" | "custom" | "feeds" => Ok(Self::Rss),
             _ => Err(format!(
-                "unknown feed '{s}' (expected all, hottest, newest, hn-top, or hn-new)"
+                "unknown feed '{s}' (expected all, hottest, newest, hn-top, hn-new, hn-ask, hn-show, or rss)"
             )),
         }
     }
@@ -704,7 +1131,8 @@ pub fn fetch_stories(feed: Feed, page: u32) -> anyhow::Result<Vec<Story>> {
     match feed {
         Feed::All => fetch_all_stories(page),
         Feed::Hottest | Feed::Newest => fetch_lobsters_stories(feed, page),
-        Feed::HnTop | Feed::HnNew => fetch_hn_stories(feed, page),
+        Feed::HnTop | Feed::HnNew | Feed::HnAsk | Feed::HnShow => fetch_hn_stories(feed, page),
+        Feed::Rss => fetch_rss_stories(page),
     }
 }
 
@@ -872,6 +1300,9 @@ pub fn fetch_stories_batch(
             });
             results
         }
+        Some(Source::Rss) => (start_page..start_page + count)
+            .map(fetch_rss_stories)
+            .collect(),
         None => Vec::new(),
     }
 }
@@ -880,6 +1311,11 @@ pub fn fetch_story_detail(feed: Feed, short_id: &str) -> anyhow::Result<StoryDet
     match feed.source() {
         Some(Source::Lobsters) => fetch_lobsters_story_detail(short_id),
         Some(Source::HackerNews) => fetch_hn_story_detail(short_id),
+        Some(Source::Rss) => Ok(StoryDetail {
+            title: String::new(),
+            url: String::new(),
+            comments: Vec::new(),
+        }),
         None => anyhow::bail!("comments require a concrete story source, not a mixed feed"),
     }
 }
@@ -902,8 +1338,251 @@ where
             next_chunk_size,
             &mut on_partial,
         ),
+        Some(Source::Rss) => Ok(StoryDetail {
+            title: String::new(),
+            url: String::new(),
+            comments: Vec::new(),
+        }),
         None => anyhow::bail!("comments require a concrete story source, not a mixed feed"),
     }
+}
+
+#[derive(Debug, Deserialize)]
+struct AlgoliaResponse {
+    #[serde(default)]
+    hits: Vec<AlgoliaHit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AlgoliaHit {
+    #[serde(rename = "objectID")]
+    object_id: String,
+    title: Option<String>,
+    url: Option<String>,
+    points: Option<i32>,
+    num_comments: Option<i32>,
+    author: Option<String>,
+    story_text: Option<String>,
+}
+
+/// Searches all of Hacker News via the public Algolia HN Search API.
+pub fn search_hn_algolia(query: &str) -> anyhow::Result<Vec<Story>> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let url = url::Url::parse_with_params(
+        "https://hn.algolia.com/api/v1/search",
+        &[("tags", "story"), ("hitsPerPage", "25"), ("query", trimmed)],
+    )?;
+    let resp = get_json_with_retry::<AlgoliaResponse>(url.as_str())?;
+    let mut stories = Vec::with_capacity(resp.hits.len());
+    for hit in resp.hits {
+        let short_id = hit.object_id;
+        let comments_url = format!("https://news.ycombinator.com/item?id={short_id}");
+        let story_url = hit
+            .url
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| comments_url.clone());
+        let description_plain = hit
+            .story_text
+            .map(|t| html_to_plain_text(&t))
+            .unwrap_or_default();
+        stories.push(Story {
+            short_id,
+            title: hit
+                .title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| String::from("[no title]")),
+            url: story_url,
+            score: hit.points.unwrap_or(0),
+            comment_count: hit.num_comments.unwrap_or(0),
+            tags: vec![String::from("hn")],
+            submitter_user: hit.author.unwrap_or_else(|| String::from("unknown")),
+            comments_url,
+            description_plain,
+            feed: Feed::HnTop,
+        });
+    }
+    Ok(stories)
+}
+
+fn fetch_rss_stories(page: u32) -> anyhow::Result<Vec<Story>> {
+    let sources = custom_rss_feeds();
+    if sources.is_empty() || page > 1 {
+        return Ok(Vec::new());
+    }
+    let mut per_feed: Vec<Vec<Story>> = Vec::new();
+    thread::scope(|scope| {
+        let handles: Vec<_> = sources
+            .iter()
+            .filter(|src| is_web_url(&src.url))
+            .map(|src| {
+                scope.spawn(move || -> anyhow::Result<Vec<Story>> {
+                    let client = http_client()?;
+                    let resp = client.get(&src.url).send()?.error_for_status()?;
+                    let mut bytes = Vec::new();
+                    resp.take((MAX_ARTICLE_HTML_BYTES + 1) as u64)
+                        .read_to_end(&mut bytes)?;
+                    let xml = String::from_utf8_lossy(&bytes);
+                    Ok(parse_rss_or_atom_xml(&xml, &src.name, &src.url))
+                })
+            })
+            .collect();
+        for handle in handles {
+            if let Ok(Ok(stories)) = handle.join() {
+                if !stories.is_empty() {
+                    per_feed.push(stories);
+                }
+            }
+        }
+    });
+    let mut merged = Vec::new();
+    let max_len = per_feed.iter().map(Vec::len).max().unwrap_or(0);
+    for i in 0..max_len {
+        for feed_list in &per_feed {
+            if let Some(story) = feed_list.get(i) {
+                merged.push(story.clone());
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// Parses RSS 2.0 (`<item>`) or Atom (`<entry>`) XML feeds into `Story` items.
+#[must_use]
+pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<Story> {
+    let doc = dom_smoothie::dom_query::Document::from(xml);
+    let mut stories = Vec::new();
+    let tag = if feed_name.trim().is_empty() {
+        "rss".to_string()
+    } else {
+        feed_name.trim().to_string()
+    };
+
+    for (idx, item) in doc.select("item").iter().take(30).enumerate() {
+        let title = sanitize_terminal_text(&item.select("title").text())
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let link = extract_rss_link(&item, base_url);
+        let desc = html_to_plain_text(&item.select("description").text());
+        let author = sanitize_terminal_text(&item.select("author").text())
+            .trim()
+            .to_string();
+        let short_id = rss_story_id(&tag, &link, idx);
+        stories.push(Story {
+            short_id,
+            title,
+            url: link.clone(),
+            score: 0,
+            comment_count: 0,
+            tags: vec![tag.clone()],
+            submitter_user: if author.is_empty() {
+                tag.clone()
+            } else {
+                author
+            },
+            comments_url: link,
+            description_plain: desc,
+            feed: Feed::Rss,
+        });
+    }
+
+    if !stories.is_empty() {
+        return stories;
+    }
+
+    for (idx, entry) in doc.select("entry").iter().take(30).enumerate() {
+        let title = sanitize_terminal_text(&entry.select("title").text())
+            .trim()
+            .to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let link = entry
+            .select("link[href]")
+            .iter()
+            .find_map(|n| {
+                let rel = n.attr("rel").map(|s| s.to_string()).unwrap_or_default();
+                if rel.is_empty() || rel == "alternate" {
+                    n.attr("href").map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+            .or_else(|| entry.select("link").attr("href").map(|s| s.to_string()))
+            .and_then(|href| resolve_rss_url(&href, base_url))
+            .unwrap_or_default();
+        let summary_raw = {
+            let s = entry.select("summary").text();
+            if s.trim().is_empty() {
+                entry.select("content").text()
+            } else {
+                s
+            }
+        };
+        let desc = html_to_plain_text(&summary_raw);
+        let author = sanitize_terminal_text(&entry.select("author name").text())
+            .trim()
+            .to_string();
+        let short_id = rss_story_id(&tag, &link, idx);
+        stories.push(Story {
+            short_id,
+            title,
+            url: link.clone(),
+            score: 0,
+            comment_count: 0,
+            tags: vec![tag.clone()],
+            submitter_user: if author.is_empty() {
+                tag.clone()
+            } else {
+                author
+            },
+            comments_url: link,
+            description_plain: desc,
+            feed: Feed::Rss,
+        });
+    }
+    stories
+}
+
+fn extract_rss_link(item: &dom_smoothie::dom_query::Selection<'_>, base_url: &str) -> String {
+    let text_link = item.select("link").text();
+    if let Some(resolved) = resolve_rss_url(&text_link, base_url) {
+        return resolved;
+    }
+    if let Some(href) = item.select("link").attr("href") {
+        if let Some(resolved) = resolve_rss_url(&href, base_url) {
+            return resolved;
+        }
+    }
+    let guid = item.select("guid").text();
+    resolve_rss_url(&guid, base_url).unwrap_or_default()
+}
+
+fn resolve_rss_url(raw: &str, base_url: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let resolved = if let Ok(base) = url::Url::parse(base_url) {
+        base.join(trimmed).ok()?.to_string()
+    } else {
+        trimmed.to_string()
+    };
+    is_web_url(&resolved).then_some(resolved)
+}
+
+fn rss_story_id(tag: &str, link: &str, idx: usize) -> String {
+    let mut hash: u64 = 14695981039346656037;
+    for b in tag.bytes().chain(link.bytes()) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    format!("{hash:016x}_{idx}")
 }
 
 fn get_json_with_retry<T: DeserializeOwned>(url: &str) -> anyhow::Result<T> {
@@ -973,10 +1652,10 @@ fn stories_feed_url(feed: Feed, page: u32) -> String {
         match feed {
             // The mixed feed has no single Lobsters endpoint; fetching it
             // never reaches this helper (see `fetch_stories`).
-            Feed::All => String::new(),
+            Feed::All | Feed::Rss => String::new(),
             Feed::Hottest => format!("https://lobste.rs/page/{}.json", page),
             Feed::Newest => format!("https://lobste.rs/newest/page/{}.json", page),
-            Feed::HnTop | Feed::HnNew => {
+            Feed::HnTop | Feed::HnNew | Feed::HnAsk | Feed::HnShow => {
                 format!(
                     "https://hacker-news.firebaseio.com/v0/{}.json",
                     feed.endpoint()
@@ -1441,11 +2120,14 @@ mod tests {
         assert_eq!(Feed::Hottest.cycle(), Feed::Newest);
         assert_eq!(Feed::Newest.cycle(), Feed::HnTop);
         assert_eq!(Feed::HnTop.cycle(), Feed::HnNew);
-        assert_eq!(Feed::HnNew.cycle(), Feed::All);
+        assert_eq!(Feed::HnNew.cycle(), Feed::HnAsk);
+        assert_eq!(Feed::HnAsk.cycle(), Feed::HnShow);
+        assert_eq!(Feed::HnShow.cycle(), Feed::Rss);
+        assert_eq!(Feed::Rss.cycle(), Feed::All);
     }
 
     #[test]
-    fn numbered_tabs_cover_all_five_feeds() {
+    fn numbered_tabs_cover_all_eight_feeds() {
         assert_eq!(
             TAB_FEEDS,
             [
@@ -1453,13 +2135,19 @@ mod tests {
                 Feed::Hottest,
                 Feed::Newest,
                 Feed::HnTop,
-                Feed::HnNew
+                Feed::HnNew,
+                Feed::HnAsk,
+                Feed::HnShow,
+                Feed::Rss,
             ]
         );
         assert_eq!(Feed::from_tab_index(0), Some(Feed::All));
         assert_eq!(Feed::from_tab_index(4), Some(Feed::HnNew));
-        assert_eq!(Feed::from_tab_index(5), None);
-        assert_eq!(Feed::HnNew.tab_index(), Some(4));
+        assert_eq!(Feed::from_tab_index(5), Some(Feed::HnAsk));
+        assert_eq!(Feed::from_tab_index(6), Some(Feed::HnShow));
+        assert_eq!(Feed::from_tab_index(7), Some(Feed::Rss));
+        assert_eq!(Feed::from_tab_index(8), None);
+        assert_eq!(Feed::Rss.tab_index(), Some(7));
     }
 
     #[test]
@@ -1571,23 +2259,33 @@ mod tests {
     }
 
     #[test]
-    fn content_type_validation_rejects_pdfs_and_binary_media() {
-        let pdf = super::validate_article_content_type(Some("application/pdf"));
-        assert!(pdf.is_err());
-        assert!(pdf.unwrap_err().to_string().contains("PDF"));
-
-        assert!(
-            super::validate_article_content_type(Some("application/pdf; charset=binary")).is_err()
+    fn content_type_validation_classifies_pdf_text_and_rejects_binary_media() {
+        assert_eq!(
+            super::validate_article_content_type(Some("application/pdf")).unwrap(),
+            super::ArticleContentKind::Pdf
+        );
+        assert_eq!(
+            super::validate_article_content_type(Some("application/pdf; charset=binary")).unwrap(),
+            super::ArticleContentKind::Pdf
         );
         assert!(super::validate_article_content_type(Some("image/png")).is_err());
         assert!(super::validate_article_content_type(Some("application/octet-stream")).is_err());
-        assert!(!super::validate_article_content_type(Some("text/html; charset=utf-8")).unwrap());
-        assert!(super::validate_article_content_type(Some("text/plain; charset=utf-8")).unwrap());
-        assert!(!super::validate_article_content_type(None).unwrap());
+        assert_eq!(
+            super::validate_article_content_type(Some("text/html; charset=utf-8")).unwrap(),
+            super::ArticleContentKind::Html
+        );
+        assert_eq!(
+            super::validate_article_content_type(Some("text/plain; charset=utf-8")).unwrap(),
+            super::ArticleContentKind::PlainText
+        );
+        assert_eq!(
+            super::validate_article_content_type(None).unwrap(),
+            super::ArticleContentKind::Html
+        );
     }
 
     #[test]
-    fn article_extraction_rejects_raw_pdf_and_strips_escape_sequences() {
+    fn article_extraction_handles_pdf_and_strips_escape_sequences() {
         let fake_pdf = "%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\nstream\n\x00\x1b[2Jbinarygarbage\nendstream";
         let err = extract_article_text(
             fake_pdf,
@@ -1596,8 +2294,15 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("PDF"));
 
-        let bytes_err = super::validate_raw_article_bytes(b"%PDF-1.7\n\x00\xff\xfe").unwrap_err();
-        assert!(bytes_err.to_string().contains("PDF"));
+        let simple_pdf = b"%PDF-1.4\n1 0 obj << /Length 96 >>\nstream\nBT /F1 12 Tf 72 720 Td (Kurt Goedel wrote a famous letter to John von Neumann in 1956 about P vs NP.) Tj ET\nendstream\nendobj\n%%EOF";
+        let pdf_article = super::extract_pdf_text(
+            simple_pdf,
+            "https://www.cs.cmu.edu/~cdm/resources/GoedelvonNeumann.pdf",
+        )
+        .unwrap();
+        assert_eq!(pdf_article.title, "GoedelvonNeumann.pdf");
+        assert!(pdf_article.text.contains("Kurt Goedel"));
+        assert!(pdf_article.text.contains("John von Neumann"));
 
         let html_with_esc = "<html><body><article><p>Safe text \x1b[31mwith enough words to pass readability extraction cleanly and safely.\x1b[0m</p></article></body></html>";
         let extracted = extract_article_text(html_with_esc, "https://example.com/esc").unwrap();
@@ -1606,12 +2311,37 @@ mod tests {
             "terminal escape bytes must be stripped from article text"
         );
 
-        let url_err = super::validate_article_url_extension(
-            "https://www.cs.cmu.edu/~cdm/resources/GoedelvonNeumann.pdf",
-        )
-        .unwrap_err();
-        assert!(url_err.to_string().contains("PDF"));
+        assert!(super::validate_article_url_extension("https://example.com/file.zip").is_err());
         assert!(super::validate_article_url_extension("https://example.com/post.html").is_ok());
+    }
+
+    #[test]
+    fn rss_and_atom_parser_and_link_extractor_work() {
+        let rss = r#"<rss version="2.0"><channel><title>Rust Blog</title>
+            <item><title>Announcing Rust 1.96</title>
+            <link>https://blog.rust-lang.org/2026/rust-1-96.html</link>
+            <description>&lt;p&gt;Great release notes.&lt;/p&gt;</description></item>
+        </channel></rss>"#;
+        let items =
+            super::parse_rss_or_atom_xml(rss, "rust-blog", "https://blog.rust-lang.org/feed.xml");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].title, "Announcing Rust 1.96");
+        assert_eq!(items[0].feed, Feed::Rss);
+        assert_eq!(items[0].tags, vec!["rust-blog"]);
+
+        let atom = r#"<feed xmlns="http://www.w3.org/2005/Atom">
+            <entry><title>Atom Entry</title>
+            <link rel="alternate" href="/posts/atom"/>
+            <summary>Summary text here</summary></entry>
+        </feed>"#;
+        let entries = super::parse_rss_or_atom_xml(atom, "atom", "https://example.com/atom.xml");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].url, "https://example.com/posts/atom");
+
+        let links = super::extract_web_urls("See https://rust-lang.org/ and https://lobste.rs.");
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].url, "https://rust-lang.org/");
+        assert_eq!(links[1].url, "https://lobste.rs");
     }
 
     #[test]

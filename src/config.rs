@@ -12,6 +12,14 @@ pub struct PersistedConfig {
     pub performance: Option<PerformanceConfig>,
     pub network: Option<NetworkConfig>,
     pub ui: Option<UiConfig>,
+    /// Optional custom RSS / Atom feeds shown in tab 8 (`RSS`).
+    pub feeds: Option<Vec<CustomFeedConfig>>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct CustomFeedConfig {
+    pub name: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -44,6 +52,7 @@ pub struct UiConfig {
     pub theme: Option<Theme>,
     pub density: Option<ListDensity>,
     pub images: Option<bool>,
+    pub split_pane: Option<bool>,
 }
 
 /// Visual density for the story list view.

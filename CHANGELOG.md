@@ -2,10 +2,16 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-09
 
 ### Added
 
+- More sources: **Ask HN** (`6`), **Show HN** (`7`), and user-configured **RSS / Atom** feeds (`8`, configured via `"feeds"` in `config.json`).
+- **Global HN Search (`S`)**: search all of Hacker News via the Algolia HN Search API right inside the TUI.
+- **Inline Link Picker (`L`)**: inspect all `http(s)` links in the current comment, thread, or article — open in browser (`Enter`/`o`), read directly in the in-terminal article reader (`a`), or copy (`y`).
+- **PDF text reader**: extracts readable text from `.pdf` links (via `pdftotext` when installed, with a built-in pure-Rust FlateDecode + PDF text-operator fallback) so papers open directly in the centered reader.
+- **Live debounced split-pane preview (`w`)**: auto-fetches top comments after resting on a story for ~300ms and supports scrolling the preview pane with `{`/`}` or mouse wheel.
+- Multi-platform GitHub release workflow (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`) with SHA256 checksums, provenance attestation, and a Homebrew formula template (`Formula/pincer-cli.rb`).
 - Lobsters and Hacker News feed support.
 - Unified **All** feed that interleaves Lobsters Hottest and HN Top by rank, plus numbered feed tabs (`1`-`5`).
 - Paged and infinite-scroll navigation modes (`m` toggles), with background prefetch and serve-while-revalidate caching.
@@ -18,6 +24,7 @@ All notable changes to this project are documented in this file.
 - Comments & article visual upgrades: rainbow vertical thread rails (`│`), `OP` submitter badge, collapsed descendant reply counts, progressive HN comment loading bar, lightweight rich text (`▎` blockquotes, `` `inline code` ``, underlined URLs), and a centered article reading column with domain, estimated reading time, and reading progress bar.
 - Article reader images: inline terminal images inside articles (auto-detected Kitty for Ghostty, iTerm2 inline images, Sixel, and halfblocks fallback via `ratatui-image`), full-screen image lightbox (`i`, `←`/`→`, `o`), and live/config toggle (`I`, `ui.images`, `PINCER_IMAGES`).
 - Article reader safety: rejects PDF/binary URLs, non-text `Content-Type` headers, and binary magic bytes cleanly before extraction, strips terminal control/escape sequences, and displays the failure reason inside the article pane.
+- Power-user navigation & ergonomics: true comment subtree folding (`z` hides all descendant replies), comment thread jumps (`J`/`K` next/prev root, `P` parent), live story-list filtering (`/` by title, `#tag`, domain, or submitter), split-pane preview on wide terminals (`w`, `ui.split_pane`, `PINCER_SPLIT_PANE`), OSC 52 clipboard yank (`y`), and mouse support (clickable feed tabs, scroll wheel, row clicks).
 - Detailed architecture documentation (`ARCHITECTURE.md`) with Mermaid diagrams: system context and module graph, runtime loop, concurrency model, flow state machine, data model/identity, story loading, caching/prefetch, All-feed merging, comments/article pipelines, rendering, configuration/persistence, error recovery, testing, CI, extension guides, invariants, and known limitations.
 - Progressive Hacker News comment loading.
 - Story-page background prefetch and cache reuse.

@@ -1,6 +1,6 @@
 use crate::api::{
-    parse_article_image_marker, story_key, ArticleImage, ArticleText, Comment, Feed, Story,
-    StoryDetail,
+    extract_web_urls, parse_article_image_marker, story_key, ArticleImage, ArticleLink,
+    ArticleText, Comment, Feed, Story, StoryDetail,
 };
 use crate::cache::CachedStories;
 use crate::config::{ListDensity, Theme};
@@ -33,16 +33,33 @@ pub enum View {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppFlowState {
     List,
+    SearchingList,
+    SearchingGlobal,
     Comments,
     SearchingComments,
     Article,
     SearchingArticle,
     HelpList,
+    HelpSearchingList,
+    HelpSearchingGlobal,
     HelpComments,
     HelpSearchingComments,
     HelpArticle,
     HelpSearchingArticle,
     Quitting,
+}
+
+/// Interactive hit-test regions recorded during rendering for mouse support.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UiHitRegions {
+    /// `(x_start, x_end, y)` for numbered feed tabs 1..8 (`0..8`) and Saved (`8`).
+    pub tab_rects: [Option<(u16, u16, u16)>; 9],
+    /// Inner list content rectangle `(x, y, width, height)` for row clicks.
+    pub list_inner: Option<(u16, u16, u16, u16)>,
+    /// Inner split-pane preview rectangle `(x, y, width, height)` for mouse scroll.
+    pub preview_inner: Option<(u16, u16, u16, u16)>,
+    /// Top visible item index in the story list (from `ListState::offset()`).
+    pub list_offset: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,11 +226,18 @@ pub struct App {
     article_rows_key: Option<(usize, bool, u64)>,
     /// Images extracted from the currently open article.
     pub article_images: Vec<ArticleImage>,
+    /// Hyperlinks extracted from the currently open article for the `L` picker.
+    pub article_links: Vec<ArticleLink>,
     pub article_image_states: Vec<ArticleImageState>,
     article_images_version: u64,
     /// Full-screen image lightbox state inside Article view.
     pub image_lightbox_open: bool,
     pub image_lightbox_index: usize,
+    /// Inline link picker modal state (`L` in Comments or Article view).
+    pub link_picker_open: bool,
+    pub link_picker_title: String,
+    pub link_picker_links: Vec<ArticleLink>,
+    pub link_picker_selected: usize,
     /// Whether inline article images are enabled (`I` toggles live).
     pub images_enabled: bool,
     /// Terminal graphics protocol picker (halfblocks in headless/tests,
@@ -237,6 +261,20 @@ pub struct App {
     collapsed_comment_ids: HashSet<String>,
     pub search_input: String,
     pub active_search: Option<String>,
+    /// Active story-list filter query (`/` in List view; matches title, domain,
+    /// submitter, or `#tag`).
+    pub list_search_query: Option<String>,
+    /// Global HN Algolia search results (`S` in List view).
+    pub global_search_query: Option<String>,
+    pub global_search_results: Vec<Story>,
+    pub global_search_view: bool,
+    pub global_search_loading: bool,
+    /// Whether split-pane preview mode is enabled on wide terminals (`w` toggles).
+    pub split_pane: bool,
+    /// Vertical scroll offset inside the split-pane preview panel.
+    pub preview_scroll: usize,
+    /// Click targets recorded during the last draw pass for mouse interaction.
+    pub hit_regions: UiHitRegions,
     pub profiling_enabled: bool,
     pub frame_count: u64,
     pub last_comments_load_ms: Option<u128>,
@@ -300,10 +338,15 @@ impl App {
             article_rows: Vec::new(),
             article_rows_key: None,
             article_images: Vec::new(),
+            article_links: Vec::new(),
             article_image_states: Vec::new(),
             article_images_version: 0,
             image_lightbox_open: false,
             image_lightbox_index: 0,
+            link_picker_open: false,
+            link_picker_title: String::new(),
+            link_picker_links: Vec::new(),
+            link_picker_selected: 0,
             images_enabled: true,
             picker: Picker::halfblocks(),
             image_cache: HashMap::new(),
@@ -320,6 +363,14 @@ impl App {
             collapsed_comment_ids: HashSet::new(),
             search_input: String::new(),
             active_search: None,
+            list_search_query: None,
+            global_search_query: None,
+            global_search_results: Vec::new(),
+            global_search_view: false,
+            global_search_loading: false,
+            split_pane: false,
+            preview_scroll: 0,
+            hit_regions: UiHitRegions::default(),
             profiling_enabled: false,
             frame_count: 0,
             last_comments_load_ms: None,
@@ -350,54 +401,266 @@ impl App {
     pub fn active_stories(&self) -> &[Story] {
         if self.bookmarks_view {
             &self.bookmarks
+        } else if self.global_search_view {
+            &self.global_search_results
         } else {
             &self.stories
         }
     }
 
-    /// Indices of the stories currently visible, honoring the unread filter.
-    /// Bookmarks are deliberately never filtered: saving a story is a signal
-    /// that it should stay reachable.
+    /// Indices of the stories currently visible, honoring both the unread
+    /// filter and any active list search query. Bookmarks are never hidden by
+    /// the unread filter, but still respond to list search.
     #[must_use]
     pub fn visible_story_indices(&self) -> Vec<usize> {
         let stories = self.active_stories();
-        if self.bookmarks_view || !self.hide_read {
-            (0..stories.len()).collect()
-        } else {
-            stories
-                .iter()
-                .enumerate()
-                .filter(|(_, story)| !self.is_story_read(story))
-                .map(|(index, _)| index)
-                .collect()
+        let filter_unread = !self.bookmarks_view && self.hide_read;
+        let query = self.list_search_query.as_deref();
+        if !filter_unread && query.is_none() {
+            return (0..stories.len()).collect();
         }
+        stories
+            .iter()
+            .enumerate()
+            .filter(|(_, story)| {
+                (!filter_unread || !self.is_story_read(story))
+                    && query.is_none_or(|q| story_matches_query(story, q))
+            })
+            .map(|(index, _)| index)
+            .collect()
     }
 
     #[must_use]
     pub fn visible_story_count(&self) -> usize {
         let stories = self.active_stories();
-        if self.bookmarks_view || !self.hide_read {
-            stories.len()
-        } else {
-            stories
-                .iter()
-                .filter(|story| !self.is_story_read(story))
-                .count()
+        let filter_unread = !self.bookmarks_view && self.hide_read;
+        let query = self.list_search_query.as_deref();
+        if !filter_unread && query.is_none() {
+            return stories.len();
         }
+        stories
+            .iter()
+            .filter(|story| {
+                (!filter_unread || !self.is_story_read(story))
+                    && query.is_none_or(|q| story_matches_query(story, q))
+            })
+            .count()
     }
 
     /// Maps the visible-list selection onto the active story collection.
     fn selected_story_index(&self) -> Option<usize> {
         let stories = self.active_stories();
-        if self.bookmarks_view || !self.hide_read {
+        let filter_unread = !self.bookmarks_view && self.hide_read;
+        let query = self.list_search_query.as_deref();
+        if !filter_unread && query.is_none() {
             return (self.selected < stories.len()).then_some(self.selected);
         }
         stories
             .iter()
             .enumerate()
-            .filter(|(_, story)| !self.is_story_read(story))
+            .filter(|(_, story)| {
+                (!filter_unread || !self.is_story_read(story))
+                    && query.is_none_or(|q| story_matches_query(story, q))
+            })
             .map(|(index, _)| index)
             .nth(self.selected)
+    }
+
+    pub fn start_list_search(&mut self) {
+        if matches!(self.flow, AppFlowState::List) {
+            self.flow = AppFlowState::SearchingList;
+            self.search_input = self.list_search_query.clone().unwrap_or_default();
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Updates live incremental filtering while typing in list search mode.
+    pub fn sync_live_list_search(&mut self) {
+        let trimmed = self.search_input.trim().to_lowercase();
+        self.list_search_query = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        };
+        self.clamp_list_selection();
+        self.needs_redraw = true;
+    }
+
+    pub fn apply_list_search(&mut self) {
+        self.sync_live_list_search();
+        self.flow = match self.flow {
+            AppFlowState::SearchingList => AppFlowState::List,
+            AppFlowState::HelpSearchingList => AppFlowState::HelpList,
+            flow => flow,
+        };
+        self.needs_redraw = true;
+    }
+
+    pub fn clear_list_search(&mut self) {
+        self.flow = match self.flow {
+            AppFlowState::SearchingList => AppFlowState::List,
+            AppFlowState::HelpSearchingList => AppFlowState::HelpList,
+            flow => flow,
+        };
+        self.search_input.clear();
+        self.list_search_query = None;
+        self.clamp_list_selection();
+        self.needs_redraw = true;
+    }
+
+    pub fn toggle_split_pane(&mut self) -> bool {
+        self.split_pane = !self.split_pane;
+        self.preview_scroll = 0;
+        self.needs_redraw = true;
+        self.split_pane
+    }
+
+    pub fn scroll_preview(&mut self, delta: i32) {
+        self.preview_scroll = self.preview_scroll.saturating_add_signed(delta as isize);
+        self.needs_redraw = true;
+    }
+
+    pub fn is_global_search_input(&self) -> bool {
+        matches!(
+            self.flow,
+            AppFlowState::SearchingGlobal | AppFlowState::HelpSearchingGlobal
+        )
+    }
+
+    pub fn start_global_search(&mut self) {
+        if matches!(self.flow, AppFlowState::List) {
+            self.flow = AppFlowState::SearchingGlobal;
+            self.search_input = self.global_search_query.clone().unwrap_or_default();
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn cancel_global_search(&mut self) {
+        self.flow = match self.flow {
+            AppFlowState::SearchingGlobal => AppFlowState::List,
+            AppFlowState::HelpSearchingGlobal => AppFlowState::HelpList,
+            flow => flow,
+        };
+        self.search_input.clear();
+        self.needs_redraw = true;
+    }
+
+    pub fn begin_global_search_fetch(&mut self, query: String) {
+        self.flow = AppFlowState::List;
+        self.bookmarks_view = false;
+        self.global_search_view = true;
+        self.global_search_loading = true;
+        self.global_search_query = Some(query.clone());
+        self.global_search_results.clear();
+        self.list_search_query = None;
+        self.selected = 0;
+        self.preview_scroll = 0;
+        self.status = format!("Searching HN for \"{query}\"...");
+        self.needs_redraw = true;
+    }
+
+    pub fn apply_global_search_results(&mut self, query: String, stories: Vec<Story>) {
+        if self.global_search_query.as_deref() != Some(query.as_str()) {
+            return;
+        }
+        let count = stories.len();
+        self.global_search_loading = false;
+        self.global_search_results = stories;
+        self.selected = 0;
+        self.preview_scroll = 0;
+        self.status = format!("HN search \"{query}\": {count} stories");
+        self.needs_redraw = true;
+    }
+
+    pub fn fail_global_search(&mut self, query: String, err: String) {
+        if self.global_search_query.as_deref() != Some(query.as_str()) {
+            return;
+        }
+        self.global_search_loading = false;
+        self.status = format!("Error searching HN: {err}");
+        self.needs_redraw = true;
+    }
+
+    pub fn leave_global_search_view(&mut self) {
+        if self.global_search_view {
+            self.global_search_view = false;
+            self.global_search_loading = false;
+            self.clamp_list_selection();
+            self.preview_scroll = 0;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn open_link_picker(&mut self) -> bool {
+        let (title, links) = match self.current_view() {
+            View::Article => {
+                let links = if !self.article_links.is_empty() {
+                    self.article_links.clone()
+                } else {
+                    extract_web_urls(&self.article_text)
+                };
+                ("Article Links".to_string(), links)
+            }
+            View::Comments => {
+                let selected_links = self
+                    .selected_comment()
+                    .map(|c| extract_web_urls(&c.comment_plain))
+                    .unwrap_or_default();
+                if !selected_links.is_empty() {
+                    ("Comment Links".to_string(), selected_links)
+                } else {
+                    let mut all = Vec::new();
+                    let mut seen = HashSet::new();
+                    for c in &self.comments {
+                        for link in extract_web_urls(&c.comment_plain) {
+                            if seen.insert(link.url.clone()) {
+                                all.push(link);
+                                if all.len() >= crate::api::MAX_PICKER_LINKS {
+                                    break;
+                                }
+                            }
+                        }
+                        if all.len() >= crate::api::MAX_PICKER_LINKS {
+                            break;
+                        }
+                    }
+                    ("Thread Links".to_string(), all)
+                }
+            }
+            View::List => return false,
+        };
+        if links.is_empty() {
+            self.link_picker_open = false;
+            return false;
+        }
+        self.link_picker_title = title;
+        self.link_picker_links = links;
+        self.link_picker_selected = 0;
+        self.link_picker_open = true;
+        self.needs_redraw = true;
+        true
+    }
+
+    pub fn close_link_picker(&mut self) {
+        if self.link_picker_open {
+            self.link_picker_open = false;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn move_link_picker(&mut self, delta: i32) {
+        let len = self.link_picker_links.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.link_picker_selected as i32 + delta).clamp(0, len as i32 - 1) as usize;
+        self.link_picker_selected = next;
+        self.needs_redraw = true;
+    }
+
+    #[must_use]
+    pub fn selected_picker_link(&self) -> Option<&ArticleLink> {
+        self.link_picker_links.get(self.link_picker_selected)
     }
 
     #[must_use]
@@ -606,10 +869,12 @@ impl App {
         self.article_rows.clear();
         self.article_rows_key = None;
         self.article_images.clear();
+        self.article_links.clear();
         self.article_image_states.clear();
         self.article_images_version = self.article_images_version.wrapping_add(1);
         self.image_lightbox_open = false;
         self.image_lightbox_index = 0;
+        self.link_picker_open = false;
         self.article_scroll = 0;
         self.article_active_search = None;
         self.search_input.clear();
@@ -632,6 +897,18 @@ impl App {
 
     /// Applies fetched article text together with extracted image metadata.
     pub fn load_article_content(&mut self, title: String, text: String, images: Vec<ArticleImage>) {
+        let links = extract_web_urls(&text);
+        self.load_article_full(title, text, images, links);
+    }
+
+    /// Applies fetched article text together with extracted images and hyperlinks.
+    pub fn load_article_full(
+        &mut self,
+        title: String,
+        text: String,
+        images: Vec<ArticleImage>,
+        links: Vec<ArticleLink>,
+    ) {
         if !title.trim().is_empty() {
             self.article_title = title;
         }
@@ -642,12 +919,14 @@ impl App {
         self.article_rows.clear();
         self.article_rows_key = None;
         self.article_images = images;
+        self.article_links = links;
         self.article_image_states = (0..self.article_images.len())
             .map(|_| ArticleImageState::Pending)
             .collect();
         self.article_images_version = self.article_images_version.wrapping_add(1);
         self.image_lightbox_open = false;
         self.image_lightbox_index = 0;
+        self.link_picker_open = false;
         self.article_scroll = 0;
         self.clear_article_loading();
         self.flow = AppFlowState::Article;
@@ -1136,7 +1415,12 @@ impl App {
     #[must_use]
     pub fn current_view(&self) -> View {
         match self.flow {
-            AppFlowState::List | AppFlowState::HelpList => View::List,
+            AppFlowState::List
+            | AppFlowState::SearchingList
+            | AppFlowState::SearchingGlobal
+            | AppFlowState::HelpList
+            | AppFlowState::HelpSearchingList
+            | AppFlowState::HelpSearchingGlobal => View::List,
             AppFlowState::Comments
             | AppFlowState::SearchingComments
             | AppFlowState::HelpComments
@@ -1154,6 +1438,8 @@ impl App {
         matches!(
             self.flow,
             AppFlowState::HelpList
+                | AppFlowState::HelpSearchingList
+                | AppFlowState::HelpSearchingGlobal
                 | AppFlowState::HelpComments
                 | AppFlowState::HelpSearchingComments
                 | AppFlowState::HelpArticle
@@ -1165,7 +1451,11 @@ impl App {
     pub fn is_search_mode(&self) -> bool {
         matches!(
             self.flow,
-            AppFlowState::SearchingComments
+            AppFlowState::SearchingList
+                | AppFlowState::HelpSearchingList
+                | AppFlowState::SearchingGlobal
+                | AppFlowState::HelpSearchingGlobal
+                | AppFlowState::SearchingComments
                 | AppFlowState::HelpSearchingComments
                 | AppFlowState::SearchingArticle
                 | AppFlowState::HelpSearchingArticle
@@ -1191,7 +1481,10 @@ impl App {
                 if idx >= len as i32 {
                     idx = len as i32 - 1;
                 }
-                self.selected = idx as usize;
+                if self.selected != idx as usize {
+                    self.selected = idx as usize;
+                    self.preview_scroll = 0;
+                }
             }
             View::Comments => self.move_comment_selection(delta),
             View::Article => {
@@ -1731,9 +2024,75 @@ impl App {
         if !self.collapsed_comment_ids.remove(&short_id) {
             self.collapsed_comment_ids.insert(short_id);
         }
+        self.mark_filtered_indices_dirty();
         self.reconcile_comments_scroll();
         self.comments_version = self.comments_version.wrapping_add(1);
         self.needs_redraw = true;
+    }
+
+    /// Jumps to the next visible top-level (`depth == 0`) comment.
+    pub fn next_root_comment(&mut self) -> bool {
+        let filtered = self.filtered_comment_indices();
+        let current_pos = filtered
+            .iter()
+            .position(|&i| i == self.comment_selected)
+            .unwrap_or(0);
+        for &idx in filtered.iter().skip(current_pos + 1) {
+            if self.comments.get(idx).is_some_and(|c| c.depth == 0) {
+                self.comment_selected = idx;
+                self.reconcile_comments_scroll();
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Jumps to the current thread's root comment, or the previous root comment
+    /// if already on a top-level comment.
+    pub fn prev_root_comment(&mut self) -> bool {
+        let filtered = self.filtered_comment_indices();
+        let current_pos = filtered
+            .iter()
+            .position(|&i| i == self.comment_selected)
+            .unwrap_or(0);
+        for &idx in filtered[..current_pos].iter().rev() {
+            if self.comments.get(idx).is_some_and(|c| c.depth == 0) {
+                self.comment_selected = idx;
+                self.reconcile_comments_scroll();
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Jumps to the nearest ancestor comment (`depth < current.depth`).
+    pub fn jump_to_parent_comment(&mut self) -> bool {
+        let Some(current_depth) = self.selected_comment().map(|c| c.depth) else {
+            return false;
+        };
+        if current_depth == 0 {
+            return false;
+        }
+        let filtered = self.filtered_comment_indices();
+        let current_pos = filtered
+            .iter()
+            .position(|&i| i == self.comment_selected)
+            .unwrap_or(0);
+        for &idx in filtered[..current_pos].iter().rev() {
+            if self
+                .comments
+                .get(idx)
+                .is_some_and(|c| c.depth < current_depth)
+            {
+                self.comment_selected = idx;
+                self.reconcile_comments_scroll();
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+        false
     }
 
     pub fn is_comment_collapsed(&self, actual_index: usize) -> bool {
@@ -1839,11 +2198,15 @@ impl App {
     pub fn toggle_help(&mut self) {
         self.flow = match self.flow {
             AppFlowState::List => AppFlowState::HelpList,
+            AppFlowState::SearchingList => AppFlowState::HelpSearchingList,
+            AppFlowState::SearchingGlobal => AppFlowState::HelpSearchingGlobal,
             AppFlowState::Comments => AppFlowState::HelpComments,
             AppFlowState::SearchingComments => AppFlowState::HelpSearchingComments,
             AppFlowState::Article => AppFlowState::HelpArticle,
             AppFlowState::SearchingArticle => AppFlowState::HelpSearchingArticle,
             AppFlowState::HelpList => AppFlowState::List,
+            AppFlowState::HelpSearchingList => AppFlowState::SearchingList,
+            AppFlowState::HelpSearchingGlobal => AppFlowState::SearchingGlobal,
             AppFlowState::HelpComments => AppFlowState::Comments,
             AppFlowState::HelpSearchingComments => AppFlowState::SearchingComments,
             AppFlowState::HelpArticle => AppFlowState::Article,
@@ -1856,6 +2219,7 @@ impl App {
     pub fn return_to_list(&mut self) {
         self.flow = AppFlowState::List;
         self.image_lightbox_open = false;
+        self.link_picker_open = false;
         // The read filter can shrink the visible list while a story is open,
         // so clamp the selection before rendering it again.
         self.clamp_list_selection();
@@ -1882,8 +2246,13 @@ impl App {
             AppFlowState::List => UiMode::List,
             AppFlowState::Comments => UiMode::Comments,
             AppFlowState::Article => UiMode::Article,
-            AppFlowState::SearchingComments | AppFlowState::SearchingArticle => UiMode::Search,
+            AppFlowState::SearchingList
+            | AppFlowState::SearchingGlobal
+            | AppFlowState::SearchingComments
+            | AppFlowState::SearchingArticle => UiMode::Search,
             AppFlowState::HelpList
+            | AppFlowState::HelpSearchingList
+            | AppFlowState::HelpSearchingGlobal
             | AppFlowState::HelpComments
             | AppFlowState::HelpSearchingComments
             | AppFlowState::HelpArticle
@@ -1978,16 +2347,26 @@ impl App {
 
     fn filtered_comment_indices(&mut self) -> Vec<usize> {
         if self.filtered_indices_dirty {
-            let result = match self.active_search.as_ref() {
-                None => (0..self.comments.len()).collect(),
-                Some(query) => self
-                    .comments
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| comment_matches_query(c, query))
-                    .map(|(i, _)| i)
-                    .collect(),
-            };
+            let mut result = Vec::with_capacity(self.comments.len());
+            let mut hidden_below_depth: Option<usize> = None;
+            for (i, c) in self.comments.iter().enumerate() {
+                if let Some(base_depth) = hidden_below_depth {
+                    if c.depth > base_depth {
+                        continue;
+                    }
+                    hidden_below_depth = None;
+                }
+                let matches_search = match self.active_search.as_ref() {
+                    None => true,
+                    Some(query) => comment_matches_query(c, query),
+                };
+                if matches_search {
+                    result.push(i);
+                }
+                if self.collapsed_comment_ids.contains(&c.short_id) {
+                    hidden_below_depth = Some(c.depth);
+                }
+            }
             self.filtered_indices_cache = result;
             self.filtered_indices_dirty = false;
         }
@@ -2013,6 +2392,77 @@ impl Default for App {
 fn comment_matches_query(comment: &Comment, query: &str) -> bool {
     comment.comment_plain.to_lowercase().contains(query)
         || comment.commenting_user.to_lowercase().contains(query)
+}
+
+/// Matches a story against a list-search query. Every whitespace-separated term
+/// must match: `#tag` matches tags specifically, while plain terms match title,
+/// tags, URL/domain, or submitter (case-insensitive).
+#[must_use]
+pub fn story_matches_query(story: &Story, query: &str) -> bool {
+    let terms: Vec<&str> = query.split_whitespace().collect();
+    if terms.is_empty() {
+        return true;
+    }
+    let title = story.title.to_lowercase();
+    let url = story.url.to_lowercase();
+    let user = story.submitter_user.to_lowercase();
+    let tags: Vec<String> = story.tags.iter().map(|t| t.to_lowercase()).collect();
+
+    terms.iter().all(|raw| {
+        let term = raw.to_lowercase();
+        if let Some(tag_q) = term.strip_prefix('#') {
+            !tag_q.is_empty() && tags.iter().any(|t| t.contains(tag_q))
+        } else {
+            title.contains(&term)
+                || url.contains(&term)
+                || user.contains(&term)
+                || tags.iter().any(|t| t.contains(&term))
+        }
+    })
+}
+
+/// Encodes `text` as an OSC 52 terminal clipboard escape sequence (works in
+/// Ghostty, iTerm2, Kitty, WezTerm, Alacritty, and over SSH with zero OS deps).
+#[must_use]
+pub fn osc52_clipboard_sequence(text: &str, in_tmux: bool) -> String {
+    let encoded = base64_encode(text.as_bytes());
+    if in_tmux {
+        format!("\x1bPtmux;\x1b\x1b]52;c;{encoded}\x07\x1b\\")
+    } else {
+        format!("\x1b]52;c;{encoded}\x07")
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
 
 fn same_story(a: &Story, b: &Story) -> bool {
@@ -2588,6 +3038,7 @@ mod tests {
                     title: format!("t{i}"),
                     text: format!("body {i}"),
                     images: Vec::new(),
+                    links: Vec::new(),
                 },
             );
         }
@@ -2653,6 +3104,7 @@ mod tests {
                 title: "lobsters".to_string(),
                 text: "lobsters body".to_string(),
                 images: Vec::new(),
+                links: Vec::new(),
             },
         );
         app.cache_article(
@@ -2662,6 +3114,7 @@ mod tests {
                 title: "hn".to_string(),
                 text: "hn body".to_string(),
                 images: Vec::new(),
+                links: Vec::new(),
             },
         );
 
