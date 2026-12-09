@@ -1,11 +1,23 @@
-use crate::api::{story_key, ArticleText, Comment, Feed, Story, StoryDetail};
+use crate::api::{
+    parse_article_image_marker, story_key, ArticleImage, ArticleText, Comment, Feed, Story,
+    StoryDetail,
+};
 use crate::cache::CachedStories;
 use crate::config::{ListDensity, Theme};
+use image::DynamicImage;
+use ratatui::layout::Size;
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::Protocol;
+use ratatui_image::sliced::SlicedProtocol;
+use ratatui_image::Resize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const COMMENTS_CACHE_CAPACITY: usize = 24;
 const STORIES_CACHE_CAPACITY: usize = 50;
 const ARTICLE_CACHE_CAPACITY: usize = 8;
+const IMAGE_CACHE_CAPACITY: usize = 32;
+pub const INLINE_IMAGE_MAX_ROWS: u16 = 14;
+pub const INLINE_IMAGE_MAX_COLS: u16 = 68;
 const INFINITE_SCROLL_LOOKAHEAD: usize = 15;
 /// Upper bound for persisted read history so state.json cannot grow forever.
 const READ_HISTORY_CAPACITY: usize = 2_000;
@@ -113,6 +125,36 @@ impl CommentLayout {
     }
 }
 
+/// One visual row inside the article reader viewport.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArticleDisplayRow {
+    Text(String),
+    ImageBody {
+        image_idx: usize,
+        row_in_image: usize,
+    },
+    ImageCaption {
+        image_idx: usize,
+    },
+    ImagePlaceholder {
+        image_idx: usize,
+    },
+}
+
+/// Lifecycle state of an image referenced by the currently open article.
+pub enum ArticleImageState {
+    Pending,
+    Loading,
+    Loaded {
+        image: DynamicImage,
+        inline: Option<SlicedProtocol>,
+        inline_cols: u16,
+        lightbox: Option<Protocol>,
+        lightbox_size: (u16, u16),
+    },
+    Failed(String),
+}
+
 pub struct App {
     pub feed: Feed,
     pub page: u32,
@@ -162,6 +204,23 @@ pub struct App {
     article_text: String,
     article_lines: Vec<String>,
     article_lines_width: Option<usize>,
+    /// Flattened display rows for the article reader (text + inline image rows).
+    article_rows: Vec<ArticleDisplayRow>,
+    article_rows_key: Option<(usize, bool, u64)>,
+    /// Images extracted from the currently open article.
+    pub article_images: Vec<ArticleImage>,
+    pub article_image_states: Vec<ArticleImageState>,
+    article_images_version: u64,
+    /// Full-screen image lightbox state inside Article view.
+    pub image_lightbox_open: bool,
+    pub image_lightbox_index: usize,
+    /// Whether inline article images are enabled (`I` toggles live).
+    pub images_enabled: bool,
+    /// Terminal graphics protocol picker (halfblocks in headless/tests,
+    /// auto-detected Kitty/iTerm2/Sixel/Halfblocks in real terminals).
+    pub picker: Picker,
+    image_cache: HashMap<String, DynamicImage>,
+    image_cache_order: VecDeque<String>,
     /// Top line of the visible article window.
     pub article_scroll: usize,
     /// Number of text rows visible in the article viewport (set by the UI
@@ -238,6 +297,17 @@ impl App {
             article_text: String::new(),
             article_lines: Vec::new(),
             article_lines_width: None,
+            article_rows: Vec::new(),
+            article_rows_key: None,
+            article_images: Vec::new(),
+            article_image_states: Vec::new(),
+            article_images_version: 0,
+            image_lightbox_open: false,
+            image_lightbox_index: 0,
+            images_enabled: true,
+            picker: Picker::halfblocks(),
+            image_cache: HashMap::new(),
+            image_cache_order: VecDeque::new(),
             article_scroll: 0,
             article_viewport: 1,
             article_active_search: None,
@@ -533,6 +603,13 @@ impl App {
         self.article_text.clear();
         self.article_lines.clear();
         self.article_lines_width = None;
+        self.article_rows.clear();
+        self.article_rows_key = None;
+        self.article_images.clear();
+        self.article_image_states.clear();
+        self.article_images_version = self.article_images_version.wrapping_add(1);
+        self.image_lightbox_open = false;
+        self.image_lightbox_index = 0;
         self.article_scroll = 0;
         self.article_active_search = None;
         self.search_input.clear();
@@ -548,8 +625,13 @@ impl App {
         self.needs_redraw = true;
     }
 
-    /// Applies fetched (or locally available) article text to the view.
+    /// Applies fetched (or locally available) article text (without images).
     pub fn load_article_text(&mut self, title: String, text: String) {
+        self.load_article_content(title, text, Vec::new());
+    }
+
+    /// Applies fetched article text together with extracted image metadata.
+    pub fn load_article_content(&mut self, title: String, text: String, images: Vec<ArticleImage>) {
         if !title.trim().is_empty() {
             self.article_title = title;
         }
@@ -557,6 +639,15 @@ impl App {
         self.article_error = None;
         self.article_lines.clear();
         self.article_lines_width = None;
+        self.article_rows.clear();
+        self.article_rows_key = None;
+        self.article_images = images;
+        self.article_image_states = (0..self.article_images.len())
+            .map(|_| ArticleImageState::Pending)
+            .collect();
+        self.article_images_version = self.article_images_version.wrapping_add(1);
+        self.image_lightbox_open = false;
+        self.image_lightbox_index = 0;
         self.article_scroll = 0;
         self.clear_article_loading();
         self.flow = AppFlowState::Article;
@@ -568,11 +659,231 @@ impl App {
         self.article_text.clear();
         self.article_lines.clear();
         self.article_lines_width = None;
+        self.article_rows.clear();
+        self.article_rows_key = None;
+        self.article_images.clear();
+        self.article_image_states.clear();
+        self.image_lightbox_open = false;
         self.article_scroll = 0;
         self.clear_article_loading();
         self.article_error = Some(message.clone());
         self.status = message;
         self.needs_redraw = true;
+    }
+
+    pub fn set_image_picker(&mut self, picker: Picker) {
+        self.picker = picker;
+        self.article_rows_key = None;
+    }
+
+    #[must_use]
+    pub fn image_protocol_label(&self) -> &'static str {
+        match self.picker.protocol_type() {
+            ProtocolType::Kitty => "Kitty",
+            ProtocolType::Iterm2 => "iTerm2",
+            ProtocolType::Sixel => "Sixel",
+            ProtocolType::Halfblocks => "Halfblocks",
+        }
+    }
+
+    /// Whether the UI should render pixel/halfblock images inline and in the
+    /// lightbox. Disabled in `Theme::Ansi` (strictly 16-color, no RGB) and
+    /// `high_contrast` mode so accessibility contracts always hold.
+    #[must_use]
+    pub fn can_render_pixel_images(&self) -> bool {
+        self.images_enabled && !self.high_contrast && self.theme != Theme::Ansi
+    }
+
+    #[must_use]
+    pub fn article_images_loading(&self) -> bool {
+        self.article_image_states
+            .iter()
+            .any(|s| matches!(s, ArticleImageState::Loading))
+    }
+
+    #[must_use]
+    pub fn cached_image(&self, url: &str) -> Option<DynamicImage> {
+        self.image_cache.get(url).cloned()
+    }
+
+    pub fn cache_image(&mut self, url: String, image: DynamicImage) {
+        if self.image_cache.contains_key(&url) {
+            self.image_cache_order.retain(|existing| existing != &url);
+        }
+        self.image_cache.insert(url.clone(), image);
+        self.image_cache_order.push_back(url);
+        while self.image_cache_order.len() > IMAGE_CACHE_CAPACITY {
+            if let Some(evicted) = self.image_cache_order.pop_front() {
+                self.image_cache.remove(&evicted);
+            }
+        }
+    }
+
+    pub fn set_article_image_loading(&mut self, idx: usize) {
+        if let Some(slot) = self.article_image_states.get_mut(idx) {
+            *slot = ArticleImageState::Loading;
+            self.article_images_version = self.article_images_version.wrapping_add(1);
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn apply_article_image_loaded(
+        &mut self,
+        idx: usize,
+        url: String,
+        image: DynamicImage,
+        inline: Option<SlicedProtocol>,
+        inline_cols: u16,
+    ) {
+        self.cache_image(url, image.clone());
+        if let Some(slot) = self.article_image_states.get_mut(idx) {
+            *slot = ArticleImageState::Loaded {
+                image,
+                inline,
+                inline_cols,
+                lightbox: None,
+                lightbox_size: (0, 0),
+            };
+            self.article_images_version = self.article_images_version.wrapping_add(1);
+            self.article_rows_key = None;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn apply_article_image_failed(&mut self, idx: usize, error: String) {
+        if let Some(slot) = self.article_image_states.get_mut(idx) {
+            *slot = ArticleImageState::Failed(error);
+            self.article_images_version = self.article_images_version.wrapping_add(1);
+            self.article_rows_key = None;
+            self.needs_redraw = true;
+        }
+    }
+
+    /// Encodes a cached/loaded image into an inline `SlicedProtocol` fitting
+    /// `max_cols` × `INLINE_IMAGE_MAX_ROWS` if needed.
+    pub fn ensure_inline_image_encoded(&mut self, idx: usize, max_cols: u16) {
+        let target_cols = max_cols.clamp(8, INLINE_IMAGE_MAX_COLS);
+        let needs_encode = match self.article_image_states.get(idx) {
+            Some(ArticleImageState::Loaded {
+                inline,
+                inline_cols,
+                ..
+            }) => inline.is_none() || *inline_cols != target_cols,
+            _ => false,
+        };
+        if !needs_encode {
+            return;
+        }
+        let picker = self.picker.clone();
+        if let Some(ArticleImageState::Loaded {
+            image,
+            inline,
+            inline_cols,
+            ..
+        }) = self.article_image_states.get_mut(idx)
+        {
+            let target = Size::new(target_cols, INLINE_IMAGE_MAX_ROWS);
+            *inline =
+                SlicedProtocol::new_with_resize(&picker, image.clone(), target, Resize::Fit(None))
+                    .ok();
+            *inline_cols = target_cols;
+            self.article_images_version = self.article_images_version.wrapping_add(1);
+            self.article_rows_key = None;
+        }
+    }
+
+    /// Lazily encodes a full-resolution `Protocol` for the lightbox modal at
+    /// exact cell dimensions `(width, height)`.
+    pub fn ensure_lightbox_protocol(&mut self, idx: usize, width: u16, height: u16) {
+        if width < 4 || height < 2 {
+            return;
+        }
+        let needs_encode = match self.article_image_states.get(idx) {
+            Some(ArticleImageState::Loaded {
+                lightbox,
+                lightbox_size,
+                ..
+            }) => lightbox.is_none() || *lightbox_size != (width, height),
+            _ => false,
+        };
+        if !needs_encode {
+            return;
+        }
+        let picker = self.picker.clone();
+        if let Some(ArticleImageState::Loaded {
+            image,
+            lightbox,
+            lightbox_size,
+            ..
+        }) = self.article_image_states.get_mut(idx)
+        {
+            *lightbox = picker
+                .new_protocol(image.clone(), Size::new(width, height), Resize::Fit(None))
+                .ok();
+            *lightbox_size = (width, height);
+        }
+    }
+
+    pub fn toggle_image_lightbox(&mut self) -> bool {
+        if self.article_images.is_empty() {
+            self.image_lightbox_open = false;
+            return false;
+        }
+        self.image_lightbox_open = !self.image_lightbox_open;
+        if self.image_lightbox_open {
+            // Default to the image currently visible near the scroll position,
+            // or keep the last valid index.
+            if let Some(visible_idx) = self.first_visible_article_image() {
+                self.image_lightbox_index = visible_idx;
+            } else {
+                self.image_lightbox_index = self
+                    .image_lightbox_index
+                    .min(self.article_images.len().saturating_sub(1));
+            }
+        }
+        self.needs_redraw = true;
+        self.image_lightbox_open
+    }
+
+    pub fn close_image_lightbox(&mut self) {
+        if self.image_lightbox_open {
+            self.image_lightbox_open = false;
+            self.needs_redraw = true;
+        }
+    }
+
+    pub fn step_image_lightbox(&mut self, delta: i32) {
+        let len = self.article_images.len();
+        if len == 0 {
+            return;
+        }
+        let next = (self.image_lightbox_index as i32 + delta).rem_euclid(len as i32) as usize;
+        self.image_lightbox_index = next;
+        self.needs_redraw = true;
+    }
+
+    pub fn toggle_images_enabled(&mut self) -> bool {
+        self.images_enabled = !self.images_enabled;
+        self.article_rows_key = None;
+        if !self.images_enabled {
+            self.image_lightbox_open = false;
+        }
+        self.needs_redraw = true;
+        self.images_enabled
+    }
+
+    fn first_visible_article_image(&self) -> Option<usize> {
+        let start = self.article_scroll;
+        let end = (start + self.article_viewport.max(1)).min(self.article_rows.len());
+        for row in self.article_rows.get(start..end).unwrap_or_default() {
+            match *row {
+                ArticleDisplayRow::ImageBody { image_idx, .. }
+                | ArticleDisplayRow::ImageCaption { image_idx }
+                | ArticleDisplayRow::ImagePlaceholder { image_idx } => return Some(image_idx),
+                ArticleDisplayRow::Text(_) => {}
+            }
+        }
+        None
     }
 
     pub fn clear_article_loading(&mut self) {
@@ -606,14 +917,77 @@ impl App {
         self.article_cache_order.retain(|id| id != &key);
     }
 
-    /// Wraps the article text for the current viewport width (cached by
-    /// width, like comments).
+    /// Wraps the article text and expands inline image markers for the current
+    /// viewport width (cached by width + image renderability + image version).
     pub fn ensure_article_lines(&mut self, width: usize) {
-        if self.article_lines_width == Some(width) {
+        let can_render_images = self.can_render_pixel_images();
+        let target_cols = (width as u16).clamp(8, INLINE_IMAGE_MAX_COLS);
+        if can_render_images {
+            for idx in 0..self.article_images.len() {
+                self.ensure_inline_image_encoded(idx, target_cols);
+            }
+        }
+        let key = (width, can_render_images, self.article_images_version);
+        if self.article_rows_key == Some(key) {
             return;
         }
+        self.article_rows_key = Some(key);
         self.article_lines_width = Some(width);
-        self.article_lines = wrap_plain_text(&self.article_text, width);
+
+        let wrap_options = textwrap::Options::new(width.max(1))
+            .break_words(true)
+            .word_splitter(textwrap::WordSplitter::NoHyphenation);
+        let mut rows: Vec<ArticleDisplayRow> = Vec::new();
+        let mut plain_lines: Vec<String> = Vec::new();
+
+        for paragraph in self.article_text.replace('\r', "").lines() {
+            if let Some(image_idx) = parse_article_image_marker(paragraph) {
+                if image_idx < self.article_images.len() {
+                    if can_render_images {
+                        if let Some(ArticleImageState::Loaded {
+                            inline: Some(sliced),
+                            ..
+                        }) = self.article_image_states.get(image_idx)
+                        {
+                            let h = sliced.size().height.max(1) as usize;
+                            for r in 0..h {
+                                rows.push(ArticleDisplayRow::ImageBody {
+                                    image_idx,
+                                    row_in_image: r,
+                                });
+                                plain_lines.push(String::new());
+                            }
+                            rows.push(ArticleDisplayRow::ImageCaption { image_idx });
+                            plain_lines.push(String::new());
+                            continue;
+                        }
+                    }
+                    rows.push(ArticleDisplayRow::ImagePlaceholder { image_idx });
+                    plain_lines.push(String::new());
+                }
+                continue;
+            }
+            let cleaned: String = paragraph
+                .chars()
+                .filter(|&ch| {
+                    ch == '\t' || (!ch.is_control() && !('\u{0080}'..='\u{009f}').contains(&ch))
+                })
+                .collect();
+            let normalized = cleaned.replace('\t', "    ");
+            let trimmed = normalized.trim_end();
+            if trimmed.is_empty() {
+                rows.push(ArticleDisplayRow::Text(String::new()));
+                plain_lines.push(String::new());
+                continue;
+            }
+            for wrapped in textwrap::wrap(trimmed, &wrap_options) {
+                let s = wrapped.into_owned();
+                plain_lines.push(s.clone());
+                rows.push(ArticleDisplayRow::Text(s));
+            }
+        }
+        self.article_rows = rows;
+        self.article_lines = plain_lines;
     }
 
     #[must_use]
@@ -622,8 +996,13 @@ impl App {
     }
 
     #[must_use]
+    pub fn article_rows(&self) -> &[ArticleDisplayRow] {
+        &self.article_rows
+    }
+
+    #[must_use]
     pub fn article_lines_len(&self) -> usize {
-        self.article_lines.len()
+        self.article_rows.len()
     }
 
     #[must_use]
@@ -634,17 +1013,22 @@ impl App {
     /// Rough reading time in whole minutes (~220 wpm, minimum 1 min when non-empty).
     #[must_use]
     pub fn article_estimated_read_minutes(&self) -> Option<usize> {
-        let words = self.article_text.split_whitespace().count();
+        let words: usize = self
+            .article_text
+            .lines()
+            .filter(|l| parse_article_image_marker(l).is_none())
+            .map(|l| l.split_whitespace().count())
+            .sum();
         if words == 0 {
             return None;
         }
         Some(words.div_ceil(220).max(1))
     }
 
-    /// Keeps the scroll offset inside the article's text.
+    /// Keeps the scroll offset inside the article's content.
     pub fn clamp_article_scroll(&mut self) {
         let max_scroll = self
-            .article_lines
+            .article_rows
             .len()
             .saturating_sub(self.article_viewport.max(1));
         self.article_scroll = self.article_scroll.min(max_scroll);
@@ -1471,6 +1855,7 @@ impl App {
 
     pub fn return_to_list(&mut self) {
         self.flow = AppFlowState::List;
+        self.image_lightbox_open = false;
         // The read filter can shrink the visible list while a story is open,
         // so clamp the selection before rendering it again.
         self.clamp_list_selection();
@@ -2202,6 +2587,7 @@ mod tests {
                 crate::api::ArticleText {
                     title: format!("t{i}"),
                     text: format!("body {i}"),
+                    images: Vec::new(),
                 },
             );
         }
@@ -2266,6 +2652,7 @@ mod tests {
             ArticleText {
                 title: "lobsters".to_string(),
                 text: "lobsters body".to_string(),
+                images: Vec::new(),
             },
         );
         app.cache_article(
@@ -2274,6 +2661,7 @@ mod tests {
             ArticleText {
                 title: "hn".to_string(),
                 text: "hn body".to_string(),
+                images: Vec::new(),
             },
         );
 

@@ -11,6 +11,13 @@ const USER_AGENT: &str =
 const HN_PAGE_SIZE: usize = 25;
 /// Upper bound for article HTML downloads; anything larger is refused.
 const MAX_ARTICLE_HTML_BYTES: usize = 5 * 1024 * 1024;
+/// Upper bound for a single article image download.
+const MAX_ARTICLE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum number of images extracted per article.
+pub const MAX_ARTICLE_IMAGES: usize = 8;
+/// Sentinel prefix placed on its own line in extracted article text to mark
+/// where an inline image belongs.
+pub const ARTICLE_IMAGE_MARKER_PREFIX: &str = "[[PINCER_IMG:";
 /// Minimum extracted article length; below this the page is considered
 /// unreadable (paywall, JavaScript-only site, or a non-article page).
 const MIN_ARTICLE_TEXT_CHARS: usize = 40;
@@ -107,11 +114,29 @@ pub struct StoryDetail {
     pub comments: Vec<Comment>,
 }
 
+/// Metadata for an image referenced inside a readable article.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArticleImage {
+    pub url: String,
+    pub alt: String,
+}
+
 /// The readable body of a linked news article, extracted from its HTML page.
 #[derive(Debug, Clone)]
 pub struct ArticleText {
     pub title: String,
     pub text: String,
+    pub images: Vec<ArticleImage>,
+}
+
+/// Parses an inline image marker line (`[[PINCER_IMG:N]]`) produced during
+/// article extraction.
+#[must_use]
+pub fn parse_article_image_marker(line: &str) -> Option<usize> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix(ARTICLE_IMAGE_MARKER_PREFIX)?;
+    let digits = rest.strip_suffix("]]")?;
+    digits.parse::<usize>().ok()
 }
 
 /// Fetches a linked story URL and extracts the readable article body.
@@ -249,7 +274,161 @@ fn extract_plain_article_text(raw: &str) -> anyhow::Result<ArticleText> {
     Ok(ArticleText {
         title: String::new(),
         text,
+        images: Vec::new(),
     })
+}
+
+fn resolve_previewable_image_url(raw_src: &str, base_url: &str) -> Option<String> {
+    let candidate = raw_src.trim();
+    if candidate.is_empty() || candidate.starts_with("data:") {
+        return None;
+    }
+    let resolved = if let Ok(base) = url::Url::parse(base_url) {
+        base.join(candidate).ok()?.to_string()
+    } else {
+        candidate.to_string()
+    };
+    if !is_web_url(&resolved) {
+        return None;
+    }
+    let path_lower = url::Url::parse(&resolved)
+        .ok()
+        .map(|u| u.path().to_ascii_lowercase())
+        .unwrap_or_default();
+    if path_lower.ends_with(".svg") || path_lower.ends_with(".ico") {
+        return None;
+    }
+    Some(resolved)
+}
+
+fn is_tiny_pixel_attr(val: Option<String>) -> bool {
+    let Some(v) = val else {
+        return false;
+    };
+    let digits = v.trim().trim_end_matches("px");
+    digits.parse::<u32>().is_ok_and(|n| n < 24)
+}
+
+/// Extracts raster images from `dom_smoothie`'s cleaned HTML and replaces each
+/// kept `<img>` with an inline sentinel marker so images render in-place.
+fn extract_images_and_marked_text(
+    content_html: &str,
+    fallback_text: &str,
+    lead_image: Option<&str>,
+    base_url: &str,
+) -> (String, Vec<ArticleImage>) {
+    let doc = dom_smoothie::dom_query::Document::from(content_html);
+    let mut images: Vec<ArticleImage> = Vec::new();
+    let mut seen_urls: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // Reserve slot 0 if a distinct og:image / lead image exists and isn't
+    // already referenced in the body.
+    let mut lead_candidate: Option<String> =
+        lead_image.and_then(|src| resolve_previewable_image_url(src, base_url));
+
+    let img_nodes = doc.select("img");
+    let mut replaced_any = false;
+    for node in img_nodes.iter() {
+        if images.len() >= MAX_ARTICLE_IMAGES {
+            break;
+        }
+        if is_tiny_pixel_attr(node.attr("width").map(|s| s.to_string()))
+            || is_tiny_pixel_attr(node.attr("height").map(|s| s.to_string()))
+        {
+            continue;
+        }
+        let raw_src = node
+            .attr("src")
+            .or_else(|| node.attr("data-src"))
+            .or_else(|| node.attr("data-lazy-src"))
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let Some(resolved) = resolve_previewable_image_url(&raw_src, base_url) else {
+            continue;
+        };
+        if !seen_urls.insert(resolved.clone()) {
+            continue;
+        }
+        if lead_candidate.as_deref() == Some(resolved.as_str()) {
+            lead_candidate = None;
+        }
+        let alt = node
+            .attr("alt")
+            .map(|s| sanitize_terminal_text(&s).trim().to_string())
+            .unwrap_or_default();
+        let idx = images.len();
+        images.push(ArticleImage { url: resolved, alt });
+        node.replace_with_html(format!("<p>\n{ARTICLE_IMAGE_MARKER_PREFIX}{idx}]]\n</p>"));
+        replaced_any = true;
+    }
+
+    let mut body = if replaced_any {
+        sanitize_terminal_text(&doc.root().formatted_text())
+            .trim()
+            .to_string()
+    } else {
+        sanitize_terminal_text(fallback_text).trim().to_string()
+    };
+
+    if let Some(hero_url) = lead_candidate {
+        if images.len() < MAX_ARTICLE_IMAGES && seen_urls.insert(hero_url.clone()) {
+            let hero_idx = images.len();
+            images.push(ArticleImage {
+                url: hero_url,
+                alt: String::new(),
+            });
+            body = format!("{ARTICLE_IMAGE_MARKER_PREFIX}{hero_idx}]]\n\n{body}");
+        }
+    }
+
+    (body, images)
+}
+
+/// Downloads and decodes a single raster image for the article reader.
+/// Enforces HTTP(S), raster `image/*` content type, a 5 MB byte cap, and
+/// sane pixel dimensions so hostile/corrupt images cannot blow up memory.
+pub fn fetch_article_image(url: &str) -> anyhow::Result<image::DynamicImage> {
+    if !is_web_url(url) {
+        anyhow::bail!("refusing non-HTTP(S) image URL");
+    }
+    let client = http_client()?;
+    let resp = client.get(url).send()?.error_for_status()?;
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let mime = ct
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if !mime.is_empty() && (!mime.starts_with("image/") || mime.contains("svg")) {
+            anyhow::bail!("unsupported image type ({mime})");
+        }
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_ARTICLE_IMAGE_BYTES as u64 {
+            anyhow::bail!("image is too large");
+        }
+    }
+    let mut bytes = Vec::new();
+    resp.take((MAX_ARTICLE_IMAGE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_ARTICLE_IMAGE_BYTES {
+        anyhow::bail!("image is too large");
+    }
+    let decoded = image::load_from_memory(&bytes)
+        .map_err(|err| anyhow::anyhow!("image decode failed: {err}"))?;
+    let (w, h) = (decoded.width(), decoded.height());
+    if w < 16 || h < 16 {
+        anyhow::bail!("ignoring tiny icon ({w}x{h})");
+    }
+    if w > 8192 || h > 8192 {
+        anyhow::bail!("image dimensions too large ({w}x{h})");
+    }
+    Ok(decoded)
 }
 
 /// Extracts the readable article body from an HTML page using the
@@ -271,9 +450,12 @@ pub fn extract_article_text(html: &str, url: &str) -> anyhow::Result<ArticleText
         .parse()
         .map_err(|err| anyhow::anyhow!("article extraction failed: {err}"))?;
     let title = sanitize_terminal_text(&article.title).trim().to_string();
-    let mut text = sanitize_terminal_text(&article.text_content)
-        .trim()
-        .to_string();
+    let (mut text, images) = extract_images_and_marked_text(
+        &article.content,
+        &article.text_content,
+        article.image.as_deref(),
+        url,
+    );
     if looks_like_binary_text(&text) {
         anyhow::bail!("binary content cannot be previewed in the terminal");
     }
@@ -295,12 +477,21 @@ pub fn extract_article_text(html: &str, url: &str) -> anyhow::Result<ArticleText
             text = rest.to_string();
         }
     }
-    if text.chars().count() < MIN_ARTICLE_TEXT_CHARS {
+    let non_marker_chars: usize = text
+        .lines()
+        .filter(|l| parse_article_image_marker(l).is_none())
+        .map(|l| l.chars().count())
+        .sum();
+    if non_marker_chars < MIN_ARTICLE_TEXT_CHARS {
         anyhow::bail!(
             "no readable article content found (the site may require JavaScript or a login)"
         );
     }
-    Ok(ArticleText { title, text })
+    Ok(ArticleText {
+        title,
+        text,
+        images,
+    })
 }
 
 struct FetchedArticlePayload {
@@ -1421,5 +1612,32 @@ mod tests {
         .unwrap_err();
         assert!(url_err.to_string().contains("PDF"));
         assert!(super::validate_article_url_extension("https://example.com/post.html").is_ok());
+    }
+
+    #[test]
+    fn article_extraction_extracts_images_and_inserts_inline_markers() {
+        let html = r#"<!doctype html>
+        <html><head><title>Image Post</title></head>
+        <body><article>
+          <h1>Image Post</h1>
+          <p>Opening paragraph with plenty of readable content so readability keeps this section.</p>
+          <figure><img src="/img/diagram.png" alt="Architecture diagram" width="600" height="400"></figure>
+          <img src="/pixel.png" width="1" height="1" alt="tracker">
+          <img src="/logo.svg" alt="vector logo">
+          <p>Closing paragraph explaining the architecture diagram shown directly above in the post.</p>
+        </article></body></html>"#;
+
+        let article = extract_article_text(html, "https://example.com/blog/post").unwrap();
+        assert_eq!(article.images.len(), 1);
+        assert_eq!(article.images[0].url, "https://example.com/img/diagram.png");
+        assert_eq!(article.images[0].alt, "Architecture diagram");
+        assert!(
+            article
+                .text
+                .lines()
+                .any(|l| super::parse_article_image_marker(l) == Some(0)),
+            "extracted text should contain inline marker for image 0: {}",
+            article.text
+        );
     }
 }

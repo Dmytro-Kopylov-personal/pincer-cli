@@ -1,5 +1,5 @@
 use crate::api::{Feed, Source, TAB_FEEDS};
-use crate::app::{App, NavMode, View};
+use crate::app::{App, ArticleDisplayRow, ArticleImageState, NavMode, View};
 use crate::config::{ListDensity, Theme};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
@@ -10,6 +10,10 @@ use ratatui::{
         ScrollbarOrientation, ScrollbarState,
     },
     Frame,
+};
+use ratatui_image::{
+    sliced::{SignedPosition, SlicedImage},
+    Image,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -493,6 +497,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
 
     draw_status(f, app, chunks[2], &palette);
+    if matches!(app.current_view(), View::Article)
+        && app.image_lightbox_open
+        && !app.is_help_visible()
+    {
+        draw_image_lightbox(f, app, &palette);
+    }
     if app.is_help_visible() {
         draw_help_overlay(f, app, &palette);
     }
@@ -1226,15 +1236,17 @@ fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     app.article_viewport = viewport_len;
     app.clamp_article_scroll();
 
-    // Build top-right metadata pill (domain · ~X min read)
+    // Build top-right metadata pill (domain · ~X min read · N imgs)
     let mut meta_spans: Vec<Span> = Vec::new();
     let domain = app
         .current_story()
         .or_else(|| app.selected_story())
         .and_then(|s| story_domain(&s.url));
     let read_mins = app.article_estimated_read_minutes();
-    if domain.is_some() || read_mins.is_some() {
+    let img_count = app.article_images.len();
+    if domain.is_some() || read_mins.is_some() || img_count > 0 {
         meta_spans.push(Span::raw(" "));
+        let mut need_sep = false;
         if let Some(ref dom) = domain {
             meta_spans.push(Span::styled(
                 dom.clone(),
@@ -1242,14 +1254,34 @@ fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
                     .fg(palette.muted)
                     .add_modifier(Modifier::ITALIC),
             ));
-            if read_mins.is_some() {
-                meta_spans.push(Span::styled(" · ", Style::default().fg(palette.border)));
-            }
+            need_sep = true;
         }
         if let Some(mins) = read_mins {
+            if need_sep {
+                meta_spans.push(Span::styled(" · ", Style::default().fg(palette.border)));
+            }
             meta_spans.push(Span::styled(
                 format!("~{mins} min read"),
                 Style::default().fg(palette.accent),
+            ));
+            need_sep = true;
+        }
+        if img_count > 0 {
+            if need_sep {
+                meta_spans.push(Span::styled(" · ", Style::default().fg(palette.border)));
+            }
+            let img_label = if img_count == 1 {
+                "1 img".to_string()
+            } else {
+                format!("{img_count} imgs")
+            };
+            meta_spans.push(Span::styled(
+                img_label,
+                Style::default().fg(if app.can_render_pixel_images() {
+                    palette.warning
+                } else {
+                    palette.muted
+                }),
             ));
         }
         meta_spans.push(Span::raw(" "));
@@ -1279,26 +1311,6 @@ fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let base_style = Style::default().fg(palette.text);
-    let match_style = Style::default()
-        .fg(palette.chip_fg)
-        .bg(palette.warning)
-        .add_modifier(Modifier::BOLD);
-    let lines: Vec<Line> = app
-        .article_lines()
-        .iter()
-        .map(|line| {
-            style_rich_line(
-                line,
-                base_style,
-                None,
-                app.article_active_search.as_deref(),
-                match_style,
-                palette,
-            )
-        })
-        .collect();
-
     // Center the reading column horizontally when the terminal is wider than
     // the comfortable line measure.
     let content_area = if inner.width as usize > read_width + 2 {
@@ -1320,9 +1332,67 @@ fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
         }
     };
 
-    let paragraph =
-        Paragraph::new(lines).scroll((app.article_scroll.min(u16::MAX as usize) as u16, 0));
-    f.render_widget(paragraph, content_area);
+    let start = app.article_scroll.min(total_lines);
+    let end = (start + viewport_len).min(total_lines);
+    let base_style = Style::default().fg(palette.text);
+    let match_style = Style::default()
+        .fg(palette.chip_fg)
+        .bg(palette.warning)
+        .add_modifier(Modifier::BOLD);
+
+    let mut visible_lines: Vec<Line> = Vec::with_capacity(end.saturating_sub(start));
+    let mut visible_images: Vec<(usize, i16)> = Vec::new();
+
+    for (vis_row, row) in app.article_rows()[start..end].iter().enumerate() {
+        match row {
+            ArticleDisplayRow::Text(line) => {
+                visible_lines.push(style_rich_line(
+                    line,
+                    base_style,
+                    None,
+                    app.article_active_search.as_deref(),
+                    match_style,
+                    palette,
+                ));
+            }
+            ArticleDisplayRow::ImageBody {
+                image_idx,
+                row_in_image,
+            } => {
+                visible_lines.push(Line::from(""));
+                if !visible_images.iter().any(|(idx, _)| idx == image_idx) {
+                    let top_y = vis_row as i16 - *row_in_image as i16;
+                    visible_images.push((*image_idx, top_y));
+                }
+            }
+            ArticleDisplayRow::ImageCaption { image_idx } => {
+                visible_lines.push(build_image_caption_line(app, *image_idx, palette));
+            }
+            ArticleDisplayRow::ImagePlaceholder { image_idx } => {
+                visible_lines.push(build_image_placeholder_line(app, *image_idx, palette));
+            }
+        }
+    }
+
+    f.render_widget(Paragraph::new(visible_lines), content_area);
+
+    // Render native/halfblock sliced images inline when no modal overlay is on top.
+    if app.can_render_pixel_images() && !app.image_lightbox_open && !app.is_help_visible() {
+        for (image_idx, top_y) in visible_images {
+            if let Some(ArticleImageState::Loaded {
+                inline: Some(sliced),
+                ..
+            }) = app.article_image_states.get(image_idx)
+            {
+                let img_w = sliced.size().width;
+                let x_pos = ((content_area.width.saturating_sub(img_w)) / 2) as i16;
+                f.render_widget(
+                    SlicedImage::new(sliced, SignedPosition::from((x_pos, top_y))),
+                    content_area,
+                );
+            }
+        }
+    }
 
     if scrollbar_visible {
         let mut scrollbar_state = ScrollbarState::new(total_lines)
@@ -1343,6 +1413,271 @@ fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
             &mut scrollbar_state,
         );
     }
+}
+
+fn build_image_caption_line(app: &App, image_idx: usize, palette: &Palette) -> Line<'static> {
+    let alt = app
+        .article_images
+        .get(image_idx)
+        .map(|i| i.alt.as_str())
+        .unwrap_or("");
+    let num = image_idx + 1;
+    let mut spans = vec![
+        Span::styled("  ▸ ", Style::default().fg(palette.accent)),
+        Span::styled(
+            format!("Figure {num}"),
+            Style::default()
+                .fg(palette.muted)
+                .add_modifier(Modifier::BOLD),
+        ),
+    ];
+    if !alt.is_empty() {
+        spans.push(Span::styled(
+            format!(": {alt}"),
+            Style::default()
+                .fg(palette.muted)
+                .add_modifier(Modifier::ITALIC),
+        ));
+    }
+    spans.push(Span::styled(
+        "  [i: fullscreen]",
+        Style::default().fg(palette.border),
+    ));
+    Line::from(spans)
+}
+
+fn build_image_placeholder_line(app: &App, image_idx: usize, palette: &Palette) -> Line<'static> {
+    let alt = app
+        .article_images
+        .get(image_idx)
+        .map(|i| i.alt.as_str())
+        .unwrap_or("");
+    let num = image_idx + 1;
+    let label = if alt.is_empty() {
+        format!("Image {num}")
+    } else {
+        format!("Image {num}: {alt}")
+    };
+
+    match app.article_image_states.get(image_idx) {
+        Some(ArticleImageState::Loading) => Line::from(vec![
+            Span::styled(
+                format!("  {} ", app.spinner_char()),
+                Style::default()
+                    .fg(palette.warning)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("Loading {label}…"),
+                Style::default()
+                    .fg(palette.muted)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ]),
+        Some(ArticleImageState::Failed(err)) => Line::from(vec![
+            Span::styled("  [", Style::default().fg(palette.border)),
+            Span::styled(label, Style::default().fg(palette.muted)),
+            Span::styled(
+                format!(" — unavailable: {err}]"),
+                Style::default()
+                    .fg(palette.muted)
+                    .add_modifier(Modifier::ITALIC),
+            ),
+        ]),
+        _ => Line::from(vec![
+            Span::styled("  [", Style::default().fg(palette.border)),
+            Span::styled(
+                label,
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("]", Style::default().fg(palette.border)),
+            Span::styled(
+                "  (i: lightbox · I: toggle)",
+                Style::default().fg(palette.muted),
+            ),
+        ]),
+    }
+}
+
+fn draw_image_lightbox(f: &mut Frame, app: &mut App, palette: &Palette) {
+    if app.article_images.is_empty() {
+        return;
+    }
+    let idx = app
+        .image_lightbox_index
+        .min(app.article_images.len().saturating_sub(1));
+    let total = app.article_images.len();
+    let img_meta = app.article_images[idx].clone();
+
+    let area = centered_rect(92, 88, f.area());
+    f.render_widget(Clear, area);
+
+    let mut title_spans = vec![Span::styled(
+        format!(" Image {}/{} ", idx + 1, total),
+        Style::default()
+            .fg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if !img_meta.alt.is_empty() {
+        title_spans.push(Span::styled("— ", Style::default().fg(palette.border)));
+        title_spans.push(Span::styled(
+            format!("{} ", img_meta.alt),
+            Style::default().fg(palette.text),
+        ));
+    }
+
+    let proto_badge = Line::from(Span::styled(
+        format!(" {} ", app.image_protocol_label()),
+        Style::default()
+            .fg(palette.warning)
+            .add_modifier(Modifier::BOLD),
+    ))
+    .right_aligned();
+
+    let bottom_hints = Line::from(vec![
+        Span::styled(
+            " ←/→ ",
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("prev/next · ", Style::default().fg(palette.muted)),
+        Span::styled(
+            "o",
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" browser · ", Style::default().fg(palette.muted)),
+        Span::styled(
+            "i/Esc",
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" close ", Style::default().fg(palette.muted)),
+    ])
+    .right_aligned();
+
+    let block = rounded_block(palette)
+        .title(Line::from(title_spans))
+        .title(proto_badge)
+        .title_bottom(bottom_hints)
+        .style(Style::default().bg(palette.overlay_bg).fg(palette.text));
+
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if inner.width < 4 || inner.height < 3 {
+        return;
+    }
+
+    let layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(1)])
+        .split(inner);
+    let img_slot = layout[0];
+    let footer_slot = layout[1];
+
+    let can_render = app.can_render_pixel_images();
+    if can_render {
+        app.ensure_lightbox_protocol(idx, img_slot.width, img_slot.height);
+    }
+
+    let mut dims_hint = String::new();
+    match app.article_image_states.get(idx) {
+        Some(ArticleImageState::Loaded {
+            image, lightbox, ..
+        }) => {
+            dims_hint = format!("{}×{}px", image.width(), image.height());
+            if can_render {
+                if let Some(proto) = lightbox {
+                    let sz = proto.size();
+                    let pad_x = img_slot.width.saturating_sub(sz.width) / 2;
+                    let pad_y = img_slot.height.saturating_sub(sz.height) / 2;
+                    let centered = Rect {
+                        x: img_slot.x + pad_x,
+                        y: img_slot.y + pad_y,
+                        width: sz.width.min(img_slot.width),
+                        height: sz.height.min(img_slot.height),
+                    };
+                    f.render_widget(Image::new(proto), centered);
+                }
+            } else {
+                let info = Paragraph::new(vec![
+                    Line::from(Span::styled(
+                        "Pixel images are disabled in ANSI / high-contrast / text-only mode.",
+                        Style::default().fg(palette.warning),
+                    )),
+                    Line::from(""),
+                    Line::from(Span::styled(
+                        format!("Dimensions: {dims_hint}"),
+                        Style::default().fg(palette.muted),
+                    )),
+                    Line::from(Span::styled(
+                        format!("URL: {}", img_meta.url),
+                        Style::default()
+                            .fg(palette.link)
+                            .add_modifier(Modifier::UNDERLINED),
+                    )),
+                ])
+                .style(Style::default().bg(palette.overlay_bg));
+                f.render_widget(info, img_slot);
+            }
+        }
+        Some(ArticleImageState::Loading) | Some(ArticleImageState::Pending) => {
+            let msg = Paragraph::new(format!(
+                "\n  {} Loading image {}/{}…",
+                app.spinner_char(),
+                idx + 1,
+                total
+            ))
+            .style(Style::default().fg(palette.warning).bg(palette.overlay_bg));
+            f.render_widget(msg, img_slot);
+        }
+        Some(ArticleImageState::Failed(err)) => {
+            let msg = Paragraph::new(vec![
+                Line::from(""),
+                Line::from(Span::styled(
+                    format!("  Could not load image: {err}"),
+                    Style::default().fg(palette.hot),
+                )),
+                Line::from(""),
+                Line::from(Span::styled(
+                    "  Press o to open this image in your browser.",
+                    Style::default().fg(palette.muted),
+                )),
+            ])
+            .style(Style::default().bg(palette.overlay_bg));
+            f.render_widget(msg, img_slot);
+        }
+        None => {}
+    }
+
+    let url_bar = Line::from(vec![
+        Span::styled(" ", Style::default().bg(palette.overlay_bg)),
+        if !dims_hint.is_empty() {
+            Span::styled(
+                format!("{dims_hint} · "),
+                Style::default().fg(palette.accent).bg(palette.overlay_bg),
+            )
+        } else {
+            Span::raw("")
+        },
+        Span::styled(
+            img_meta.url,
+            Style::default()
+                .fg(palette.muted)
+                .bg(palette.overlay_bg)
+                .add_modifier(Modifier::ITALIC),
+        ),
+    ]);
+    f.render_widget(
+        Paragraph::new(url_bar).style(Style::default().bg(palette.overlay_bg)),
+        footer_slot,
+    );
 }
 
 /// Renders a single line of comment/article text with lightweight rich styling:
@@ -2047,20 +2382,34 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
                 ],
                 palette,
             ),
-            View::Article => build_keycap_spans(
-                &[
-                    ("j/k", " scroll"),
-                    ("/", " search"),
-                    ("n", " next match"),
-                    ("g/G", " top/bottom"),
-                    ("pgup/pgdn", "=page"),
-                    ("o", "=browser"),
-                    ("T", "=theme"),
-                    ("r", "=reload"),
-                    ("esc", "=back"),
-                ],
-                palette,
-            ),
+            View::Article => {
+                if app.image_lightbox_open {
+                    build_keycap_spans(
+                        &[
+                            ("←/→ h/l", " prev/next"),
+                            ("o", "=open image in browser"),
+                            ("i / esc", "=close lightbox"),
+                            ("q", "=quit"),
+                        ],
+                        palette,
+                    )
+                } else {
+                    build_keycap_spans(
+                        &[
+                            ("j/k", " scroll"),
+                            ("/", " search"),
+                            ("n", " next"),
+                            ("i", "=images"),
+                            ("I", "=toggle imgs"),
+                            ("pgup/pgdn", "=page"),
+                            ("o", "=browser"),
+                            ("T", "=theme"),
+                            ("esc", "=back"),
+                        ],
+                        palette,
+                    )
+                }
+            }
         }
     };
 
@@ -2158,6 +2507,7 @@ fn draw_help_overlay(f: &mut Frame, app: &App, palette: &Palette) {
         help_row("z", "Collapse / expand comment", palette),
         help_row("c", "Open comment permalink", palette),
         help_row("Space / PgDn", "Page down in article", palette),
+        help_row("i / I", "Image lightbox / toggle imgs", palette),
         help_row("Esc / Backspace", "Return to story list", palette),
         Line::from(""),
         help_section("Appearance & Global", palette),

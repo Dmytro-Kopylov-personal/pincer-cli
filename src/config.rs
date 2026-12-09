@@ -43,6 +43,7 @@ pub struct UiConfig {
     pub high_contrast: Option<bool>,
     pub theme: Option<Theme>,
     pub density: Option<ListDensity>,
+    pub images: Option<bool>,
 }
 
 /// Visual density for the story list view.

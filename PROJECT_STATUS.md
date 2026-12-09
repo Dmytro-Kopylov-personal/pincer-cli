@@ -11,7 +11,7 @@ bookmarks; persistence; and CI/release workflows.
 ## Current functionality
 
 - **Story list**: feed/source variants (Lobsters Hottest/Newest, HN Top/New, and a unified **All** feed that interleaves both providers by rank), top feed tab bar, heat-colored scores (`▲`), italic domain cues, deterministic tag hues, compact / cozy 2-line card density toggle (`v`), selection, refresh, feed switch (`Tab` or numbered tabs `1`-`5`), paged / infinite navigation (`m`), page navigation (`[`/`]`, `PageUp`/`PageDown`), and per-feed state so switching back is instant.
-- **Article reader**: `a` opens the selected story's linked article as readable terminal text inside a centered column (capped at 86 chars on wide terminals) with domain, estimated reading time, reading progress bar, and lightweight quote/code/link styling. External pages are fetched in a background thread and reduced to their readable body with dom_smoothie (readability); Ask HN / Lobsters text posts render their story text locally. Cached per story, with in-article search (`/`, `n`), page scrolling, reload, and browser-open fallback.
+- **Article reader**: `a` opens the selected story's linked article as readable terminal text inside a centered column (capped at 86 chars on wide terminals) with inline terminal images (auto-detected Kitty/iTerm2/Sixel/Halfblocks via `ratatui-image`), full-screen image lightbox (`i`), live image toggle (`I`), domain, estimated reading time, reading progress bar, and lightweight quote/code/link styling. External pages are fetched in a background thread (rejecting PDFs/binaries cleanly and stripping terminal escape sequences) and reduced to their readable body with dom_smoothie (readability); Ask HN / Lobsters text posts render their story text locally. Cached per story, with in-article search (`/`, `n`), page scrolling, reload, and browser-open fallback.
 - **Read tracking**: opening a story's comments, article, or link/thread in a browser marks it read (persisted `✓` marker + muted title); `u` toggles an unread-only filter that hides read stories from feeds.
 - **Bookmarks**: `s` saves/unsaves the selected story and `B` toggles a saved-stories view that is browsable without a network request; bookmarks persist in `state.json`.
 - **Comments view**: threaded rendering with rainbow vertical thread rails (`│`), capped indentation, `OP` submitter badge, collapsed reply counts, progressive HN loading bar, lightweight rich text (`>` quotes, `` `code` ``, underlined URLs), selected-row highlighting, slim scrollbar, comment permalink open (`c`), collapse/expand toggle (`z`), in-thread search (`/` + Enter), next search hit (`n`), and jump to next high-score comment (`H`). Comments/article requests are pinned to the story that was opened, so filtering or selection changes cannot retarget them.
@@ -57,7 +57,7 @@ bookmarks; persistence; and CI/release workflows.
 ## Controls
 
 - **Global/list**: `j/k`, arrows, `g/G`, `tab` / `1`-`5` (feeds), `v` (compact/cozy), `T` (cycle theme), `m` (nav mode), `r`, `enter`, `a` (article reader), `s` (bookmark), `B` (bookmarks view), `u` (unread filter), `o`, `b`, `[`/`]`, `PageUp`/`PageDown`, `?`, `p`, `q`
-- **Article**: `j/k`, arrows, `g/G`, `Space`/`PageUp`/`PageDown`, `/`, `n`, `o`, `r`, `T`, `Esc`, `?`, `p`, `q`
+- **Article**: `j/k`, arrows, `g/G`, `Space`/`PageUp`/`PageDown`, `/`, `n`, `i` (image lightbox), `I` (toggle images), `o`, `r`, `T`, `Esc`, `?`, `p`, `q`
 - **Comments**: `j/k`, arrows, `g/G`, `/`, `n`, `H`, `z`, `o`, `b`, `c`, `T`, `Esc`, `?`, `p`, `q`
 
 ### Accessibility usage notes
@@ -121,4 +121,4 @@ Detailed design, invariants, and extension guidance:
 
 ## Dependencies
 
-`ratatui 0.30`, `crossterm 0.28`, `reqwest 0.12` (blocking, rustls-tls, json), `serde`/`serde_json`, `open 5`, `anyhow`, `textwrap 0.16`, `dom_smoothie 0.20` (article readability extraction), `unicode-width 0.2` (display-width layout), and `url 2` (browser URL validation). Dev: `proptest 1`.
+`ratatui 0.30`, `ratatui-image 12`, `image 0.25`, `crossterm 0.28`, `reqwest 0.12` (blocking, rustls-tls, json), `serde`/`serde_json`, `open 5`, `anyhow`, `textwrap 0.16`, `dom_smoothie 0.20` (article readability extraction), `unicode-width 0.2` (display-width layout), and `url 2` (browser URL validation). Dev: `proptest 1`.

@@ -35,7 +35,7 @@ For internals — runtime loop, state machine, caching/prefetch, and concurrency
 - **Story feeds**: Lobsters (Hottest/Newest) + HN (Top/New), plus a unified **All** feed that interleaves both sources by rank; interactive top feed tab bar with numbered tabs (`1`-`5`) and `Tab` cycling
 - **Story list views**: press `v` to toggle between **compact** (1-line) and **cozy** (2-line story cards with a left selection bar and aligned score column); heat-colored scores (`▲`), italic domain cues, deterministic tag hues, and soft selection highlights
 - **Navigation modes**: paged or infinite scroll (`m` toggles), with background prefetch and serve-while-revalidate caching
-- **Article reader**: press `a` to open the linked article as readable text inside a centered terminal column (capped at 86 cols on wide screens) with domain, estimated reading time, reading progress bar, and lightweight quote/code/link styling (readability extraction, cached; paywalled/JS-only sites show a recovery hint)
+- **Article reader**: press `a` to open the linked article as readable text inside a centered terminal column (capped at 86 cols on wide screens) with **inline terminal images** (auto-detected Kitty for Ghostty, iTerm2 inline images, Sixel, and universal halfblocks fallback) plus a full-screen image lightbox (`i`) and toggle (`I`), domain, estimated reading time, reading progress bar, and lightweight quote/code/link styling (readability extraction, cached; PDFs/binaries/paywalls show a clear recovery hint)
 - **Read tracking**: opening comments, the article, or the link/thread in a browser marks a story read (`✓` marker, dimmed title); `u` hides read stories; history and filter state persist across restarts
 - **Bookmarks**: `s` saves/unsaves the selected story and `B` opens the saved-stories view, persisted across restarts with enough metadata to browse offline
 - **Threaded comments** with rainbow vertical thread guide rails (`│`), `OP` author badge, collapsed reply counts, progressive loading progress gauge, and lightweight rich text (`>` blockquotes, `` `inline code` ``, underlined URLs)
@@ -112,7 +112,9 @@ cargo build --release
 - `g` / `G`: top / bottom
 - `/`: search within the article
 - `n`: next search match
-- `o`: open the original page in browser
+- `o`: open the original page in browser (or current image URL inside the lightbox)
+- `i`: open / close full-screen image lightbox (`←`/`→` or `h`/`l` step images, `o` opens image in browser)
+- `I`: toggle inline article images on / off
 - `r`: reload (re-fetch + re-extract)
 - `Esc`: back to list
 
@@ -224,7 +226,8 @@ Set preset in `~/.config/pincer-cli/config.json`:
   "ui": {
     "high_contrast": false,
     "theme": "dark",
-    "density": "compact"
+    "density": "compact",
+    "images": true
   }
 }
 ```
@@ -236,6 +239,7 @@ Supported values:
 - `startup.nav_mode`: `"paged"` (default), `"infinite"`
 - `ui.theme`: `"dark"` (default), `"pincer"`, `"catppuccin"`, `"tokyo-night"`, `"gruvbox"`, `"light"`, `"ansi"` (16-color only)
 - `ui.density`: `"compact"` (default), `"cozy"`
+- `ui.images`: `true` (default), `false`
 
 You can also override by environment variable:
 
@@ -245,6 +249,7 @@ PINCER_STARTUP_FEED=all PINCER_STARTUP_PAGE=1 cargo run
 PINCER_STARTUP_RESTORE_FEED_PAGE=true cargo run
 PINCER_THEME=pincer cargo run
 PINCER_DENSITY=cozy cargo run
+PINCER_IMAGES=false cargo run
 PINCER_PREFETCH_MAX_PAGES=30 cargo run
 PINCER_HN_PROGRESSIVE_INITIAL_COMMENTS=12 PINCER_HN_PROGRESSIVE_STEP_COMMENTS=24 cargo run
 PINCER_HN_COMMENTS_FETCH_CONCURRENCY=16 cargo run

@@ -784,11 +784,18 @@ border shows a live progress bar (`⠋ loaded/expected ████░░░░`
 ### Article rendering
 
 The article pane wraps text to a comfortable reading column (capped at 86
-columns and horizontally centered on wide terminals), displays domain and
-estimated reading time (`~N min read`) in the top-right border, and renders a
-reading progress bar (`████░░░░ 48%`) in the bottom-right border. Body lines
-share the rich-text quote/code/link/search renderer. `draw_article` also updates
-the wrap cache and viewport size used by input handling.
+columns and horizontally centered on wide terminals), displays domain,
+estimated reading time (`~N min read`), and image count in the top-right
+border, and renders a reading progress bar (`████░░░░ 48%`) in the bottom-right
+border. Body lines share the rich-text quote/code/link/search renderer.
+Extracted raster images (`<img>` and `og:image`, up to 8 per article, capped at
+5 MB each, HTTP(S) only) download asynchronously in background threads and
+render inline via `ratatui-image`'s `SlicedImage` (auto-detected Kitty for
+Ghostty, iTerm2 inline images, Sixel, or halfblocks fallback; automatically
+disabled in `ansi` and `high_contrast` modes). Pressing `i` opens a centered
+full-resolution image lightbox (`←`/`→` step, `o` opens the image URL in the
+browser); `I` toggles inline images live. `draw_article` also updates the wrap
+cache and viewport size used by input handling.
 
 ### Status and help
 
@@ -838,6 +845,7 @@ Environment overrides:
 | `PINCER_HIGH_CONTRAST` | High-contrast palette |
 | `PINCER_THEME` | `dark` / `pincer` / `catppuccin` / `tokyo-night` / `gruvbox` / `light` / `ansi` |
 | `PINCER_DENSITY` | `compact` / `cozy` |
+| `PINCER_IMAGES` | `true` / `false` (inline article images) |
 | `PINCER_PREFETCH_MAX_PAGES` | Background page budget |
 | `PINCER_HN_PROGRESSIVE_INITIAL_COMMENTS` | First progressive chunk |
 | `PINCER_HN_PROGRESSIVE_STEP_COMMENTS` | Later progressive chunks |

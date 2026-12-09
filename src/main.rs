@@ -5,14 +5,15 @@ use crossterm::{
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
 use pincer_cli::api;
-use pincer_cli::app::{App, NavMode, View};
+use pincer_cli::app::{App, NavMode, View, INLINE_IMAGE_MAX_COLS, INLINE_IMAGE_MAX_ROWS};
 use pincer_cli::cache;
 use pincer_cli::config;
 use pincer_cli::keymap::{KeyAction, KeyContext, Keymap};
 use pincer_cli::settings;
 use pincer_cli::state;
 use pincer_cli::ui;
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{backend::CrosstermBackend, layout::Size, Terminal};
+use ratatui_image::{picker::Picker, sliced::SlicedProtocol, Resize};
 use std::io;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
@@ -63,6 +64,14 @@ struct ArticleLoadResult {
     elapsed_ms: u128,
 }
 
+struct ArticleImageLoadResult {
+    feed: api::Feed,
+    short_id: String,
+    image_idx: usize,
+    url: String,
+    result: Result<(image::DynamicImage, Option<SlicedProtocol>, u16), String>,
+}
+
 /// Input-related settings bundled to keep the key handler signature small.
 #[derive(Clone, Copy)]
 struct InputConfig {
@@ -105,6 +114,10 @@ fn main() -> Result<()> {
         }
     }
 
+    // Detect terminal graphics protocol (Ghostty -> Kitty, iTerm2 -> iTerm2,
+    // Sixel, or Halfblocks fallback) before enabling our own raw mode.
+    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+
     enable_raw_mode()?;
     let _terminal_restore = TerminalRestore;
     let mut stdout = io::stdout();
@@ -113,6 +126,7 @@ fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new();
+    app.set_image_picker(picker);
     let loaded_config = match config::load_config() {
         Ok(cfg) => cfg,
         Err(e) => {
@@ -124,6 +138,7 @@ fn main() -> Result<()> {
     app.high_contrast = settings.high_contrast;
     app.theme = settings.theme;
     app.list_density = settings.density;
+    app.images_enabled = settings.images;
     api::set_runtime_config(api::ApiRuntimeConfig {
         connect_timeout_ms: settings.connect_timeout_ms,
         request_timeout_ms: settings.request_timeout_ms,
@@ -207,6 +222,7 @@ fn run(
     let (stories_tx, stories_rx) = mpsc::channel::<StoriesLoadResult>();
     let (prefetch_tx, prefetch_rx) = mpsc::channel::<StoriesPrefetchResult>();
     let (article_tx, article_rx) = mpsc::channel::<ArticleLoadResult>();
+    let (image_tx, image_rx) = mpsc::channel::<ArticleImageLoadResult>();
     // Seed cache from disk so stale-while-revalidate has data on startup.
     // Also pre-populate feed states so the first Tab to any feed is instant.
     for feed in [
@@ -345,7 +361,8 @@ fn run(
             }
         }
         apply_comments_load_results(app, comments_rx);
-        apply_article_load_results(app, &article_rx);
+        apply_article_load_results(app, &article_rx, &image_tx);
+        apply_article_image_results(app, &image_rx);
 
         if app.is_quitting() {
             break;
@@ -354,7 +371,8 @@ fn run(
         let loading = app.stories_loading
             || app.comments_loading
             || app.background_refreshing
-            || app.article_loading;
+            || app.article_loading
+            || app.article_images_loading();
         let poll_duration = if loading {
             Duration::from_millis(80)
         } else {
@@ -372,6 +390,7 @@ fn run(
                         &prefetch_tx,
                         comments_tx,
                         &article_tx,
+                        &image_tx,
                         InputConfig { keymap, settings },
                     );
                     state_dirty = true;
@@ -414,6 +433,7 @@ fn run(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn handle_key(
     app: &mut App,
     code: KeyCode,
@@ -421,6 +441,7 @@ fn handle_key(
     prefetch_tx: &Sender<StoriesPrefetchResult>,
     comments_tx: &Sender<CommentsLoadResult>,
     article_tx: &Sender<ArticleLoadResult>,
+    image_tx: &Sender<ArticleImageLoadResult>,
     config: InputConfig,
 ) {
     let keymap = config.keymap;
@@ -428,6 +449,36 @@ fn handle_key(
     if app.is_help_visible() {
         match code {
             KeyCode::Esc | KeyCode::Char('?') => app.toggle_help(),
+            KeyCode::Char('q') => app.request_quit(),
+            _ => {}
+        }
+        return;
+    }
+
+    if app.image_lightbox_open && matches!(app.current_view(), View::Article) {
+        match code {
+            KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('i') => app.close_image_lightbox(),
+            KeyCode::Left
+            | KeyCode::Char('h')
+            | KeyCode::Up
+            | KeyCode::Char('k')
+            | KeyCode::Char('[') => app.step_image_lightbox(-1),
+            KeyCode::Right
+            | KeyCode::Char('l')
+            | KeyCode::Down
+            | KeyCode::Char('j')
+            | KeyCode::Char(']')
+            | KeyCode::Char(' ') => app.step_image_lightbox(1),
+            KeyCode::Char('o') => {
+                if let Some(img) = app.article_images.get(app.image_lightbox_index).cloned() {
+                    open_web_url(
+                        app,
+                        &img.url,
+                        "Opened image in browser",
+                        "Error opening image",
+                    );
+                }
+            }
             KeyCode::Char('q') => app.request_quit(),
             _ => {}
         }
@@ -558,7 +609,7 @@ fn handle_key(
                     );
                 }
             } else if matches!(app.current_view(), View::Article) {
-                refresh_current_article(app, article_tx);
+                refresh_current_article(app, article_tx, image_tx);
             } else {
                 refresh_current_comments(app, comments_tx, settings);
             }
@@ -682,7 +733,27 @@ fn handle_key(
         }
         KeyAction::OpenArticle => {
             if matches!(app.current_view(), View::List) {
-                open_article(app, article_tx);
+                open_article(app, article_tx, image_tx);
+            }
+        }
+        KeyAction::ToggleImageLightbox => {
+            if matches!(app.current_view(), View::Article) {
+                if app.article_images.is_empty() {
+                    app.status = String::from("No images found in this article");
+                } else if app.toggle_image_lightbox() {
+                    start_article_image_fetches(app, image_tx);
+                }
+            }
+        }
+        KeyAction::ToggleImages => {
+            if matches!(app.current_view(), View::Article) {
+                let enabled = app.toggle_images_enabled();
+                if enabled {
+                    start_article_image_fetches(app, image_tx);
+                    app.status = format!("Article images enabled ({})", app.image_protocol_label());
+                } else {
+                    app.status = String::from("Article images disabled");
+                }
             }
         }
         KeyAction::OpenStoryLink => open_main_link(app),
@@ -1149,27 +1220,36 @@ fn activate_feed(
 /// their own comments page) render their story body locally. Everything else
 /// fetches the linked page in a background thread and extracts the readable
 /// article body.
-fn open_article(app: &mut App, article_tx: &Sender<ArticleLoadResult>) {
+fn open_article(
+    app: &mut App,
+    article_tx: &Sender<ArticleLoadResult>,
+    image_tx: &Sender<ArticleImageLoadResult>,
+) {
     let Some(story) = app.selected_story().cloned() else {
         app.status = String::from("No story selected");
         return;
     };
-    open_article_for_story(app, story, article_tx);
+    open_article_for_story(app, story, article_tx, image_tx);
 }
 
-fn refresh_current_article(app: &mut App, article_tx: &Sender<ArticleLoadResult>) {
+fn refresh_current_article(
+    app: &mut App,
+    article_tx: &Sender<ArticleLoadResult>,
+    image_tx: &Sender<ArticleImageLoadResult>,
+) {
     let Some(story) = app.current_story().cloned() else {
         app.status = String::from("No article open");
         return;
     };
     app.invalidate_article_cache(story.feed, &story.short_id);
-    open_article_for_story(app, story, article_tx);
+    open_article_for_story(app, story, article_tx, image_tx);
 }
 
 fn open_article_for_story(
     app: &mut App,
     story: api::Story,
     article_tx: &Sender<ArticleLoadResult>,
+    image_tx: &Sender<ArticleImageLoadResult>,
 ) {
     let short_id = story.short_id.clone();
     let title = story.title.clone();
@@ -1196,8 +1276,16 @@ fn open_article_for_story(
     }
 
     if let Some(cached) = app.cached_article(feed, &short_id) {
-        app.load_article_text(cached.title, cached.text);
-        app.status = String::from("Loaded article (cached)");
+        let img_count = cached.images.len();
+        app.load_article_content(cached.title, cached.text, cached.images);
+        if img_count > 0 && app.images_enabled {
+            start_article_image_fetches(app, image_tx);
+        }
+        app.status = if img_count > 0 {
+            format!("Loaded article (cached, {img_count} images)")
+        } else {
+            String::from("Loaded article (cached)")
+        };
         return;
     }
 
@@ -1215,7 +1303,66 @@ fn open_article_for_story(
     });
 }
 
-fn apply_article_load_results(app: &mut App, article_rx: &Receiver<ArticleLoadResult>) {
+fn start_article_image_fetches(app: &mut App, image_tx: &Sender<ArticleImageLoadResult>) {
+    let Some(feed) = app.article_story_feed else {
+        return;
+    };
+    let Some(short_id) = app.article_story_short_id.clone() else {
+        return;
+    };
+    let picker = app.picker.clone();
+    let total = app.article_images.len();
+    for idx in 0..total {
+        let is_pending = matches!(
+            app.article_image_states.get(idx),
+            Some(pincer_cli::app::ArticleImageState::Pending)
+        );
+        if !is_pending {
+            continue;
+        }
+        let url = app.article_images[idx].url.clone();
+        if let Some(cached) = app.cached_image(&url) {
+            let target = Size::new(INLINE_IMAGE_MAX_COLS, INLINE_IMAGE_MAX_ROWS);
+            let inline =
+                SlicedProtocol::new_with_resize(&picker, cached.clone(), target, Resize::Fit(None))
+                    .ok();
+            app.apply_article_image_loaded(idx, url, cached, inline, INLINE_IMAGE_MAX_COLS);
+            continue;
+        }
+        app.set_article_image_loading(idx);
+        let sender = image_tx.clone();
+        let picker_bg = picker.clone();
+        let story_id = short_id.clone();
+        thread::spawn(move || {
+            let result = api::fetch_article_image(&url)
+                .map(|decoded| {
+                    let target = Size::new(INLINE_IMAGE_MAX_COLS, INLINE_IMAGE_MAX_ROWS);
+                    let inline = SlicedProtocol::new_with_resize(
+                        &picker_bg,
+                        decoded.clone(),
+                        target,
+                        Resize::Fit(None),
+                    )
+                    .ok();
+                    (decoded, inline, INLINE_IMAGE_MAX_COLS)
+                })
+                .map_err(|e| e.to_string());
+            let _ = sender.send(ArticleImageLoadResult {
+                feed,
+                short_id: story_id,
+                image_idx: idx,
+                url,
+                result,
+            });
+        });
+    }
+}
+
+fn apply_article_load_results(
+    app: &mut App,
+    article_rx: &Receiver<ArticleLoadResult>,
+    image_tx: &Sender<ArticleImageLoadResult>,
+) {
     loop {
         match article_rx.try_recv() {
             Ok(loaded) => {
@@ -1229,12 +1376,58 @@ fn apply_article_load_results(app: &mut App, article_rx: &Receiver<ArticleLoadRe
                 app.clear_article_loading();
                 match loaded.result {
                     Ok(article) => {
+                        let img_count = article.images.len();
                         app.cache_article(loaded.feed, loaded.short_id, article.clone());
-                        app.load_article_text(article.title, article.text);
-                        app.status = format!("Loaded article in {}ms", loaded.elapsed_ms);
+                        app.load_article_content(article.title, article.text, article.images);
+                        if img_count > 0 && app.images_enabled {
+                            start_article_image_fetches(app, image_tx);
+                        }
+                        app.status = if img_count > 0 {
+                            format!(
+                                "Loaded article in {}ms ({img_count} images, i=lightbox)",
+                                loaded.elapsed_ms
+                            )
+                        } else {
+                            format!("Loaded article in {}ms", loaded.elapsed_ms)
+                        };
                     }
                     Err(error_message) => {
                         app.fail_article(format!("Error loading article: {error_message}"));
+                    }
+                }
+            }
+            Err(TryRecvError::Empty) => break,
+            Err(TryRecvError::Disconnected) => break,
+        }
+    }
+}
+
+fn apply_article_image_results(app: &mut App, image_rx: &Receiver<ArticleImageLoadResult>) {
+    loop {
+        match image_rx.try_recv() {
+            Ok(loaded) => {
+                // Cache decoded images even if the user left the article, so
+                // reopening the story displays images immediately.
+                let is_current = app.article_story_feed == Some(loaded.feed)
+                    && app.article_story_short_id.as_deref() == Some(loaded.short_id.as_str());
+                match loaded.result {
+                    Ok((decoded, inline, cols)) => {
+                        if is_current {
+                            app.apply_article_image_loaded(
+                                loaded.image_idx,
+                                loaded.url,
+                                decoded,
+                                inline,
+                                cols,
+                            );
+                        } else {
+                            app.cache_image(loaded.url, decoded);
+                        }
+                    }
+                    Err(err) => {
+                        if is_current {
+                            app.apply_article_image_failed(loaded.image_idx, err);
+                        }
                     }
                 }
             }

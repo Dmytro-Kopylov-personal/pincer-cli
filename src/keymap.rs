@@ -66,6 +66,8 @@ pub enum KeyAction {
     ToggleBookmarksView,
     OpenComments,
     OpenArticle,
+    ToggleImageLightbox,
+    ToggleImages,
     OpenStoryLink,
     OpenCommentsThread,
     OpenCommentPermalink,
@@ -125,6 +127,8 @@ impl Keymap {
                 KeyCode::PageUp => Some(KeyAction::PrevPage),
                 KeyCode::Char('/') | KeyCode::F(3) => Some(KeyAction::StartSearch),
                 KeyCode::Char('n') | KeyCode::F(4) => Some(KeyAction::NextMatch),
+                KeyCode::Char('i') => Some(KeyAction::ToggleImageLightbox),
+                KeyCode::Char('I') => Some(KeyAction::ToggleImages),
                 _ => None,
             },
             KeyContext::Search => match code {
@@ -185,6 +189,8 @@ impl Keymap {
                 KeyCode::PageUp => Some(KeyAction::PrevPage),
                 KeyCode::Char('/') | KeyCode::F(3) => Some(KeyAction::StartSearch),
                 KeyCode::Char('n') | KeyCode::F(4) => Some(KeyAction::NextMatch),
+                KeyCode::Char('i') => Some(KeyAction::ToggleImageLightbox),
+                KeyCode::Char('I') => Some(KeyAction::ToggleImages),
                 _ => None,
             },
             KeyContext::Search => match code {

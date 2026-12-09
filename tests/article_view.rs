@@ -134,3 +134,98 @@ fn article_search_jumps_to_match_region() {
     let buf = render(&mut app, 80, 24);
     assert!(rendered_text(&buf).contains("the TARGET phrase sits here"));
 }
+
+#[test]
+fn article_renders_inline_images_and_lightbox_and_respects_ansi_theme() {
+    use pincer_cli::api::ArticleImage;
+    use pincer_cli::config::Theme;
+
+    let mut app = App::new();
+    app.stories = vec![story()];
+    app.begin_article(Feed::Hottest, "s1".to_string(), "Image Story".to_string());
+    let images = vec![
+        ArticleImage {
+            url: "https://example.com/a.png".to_string(),
+            alt: "System diagram".to_string(),
+        },
+        ArticleImage {
+            url: "https://example.com/b.png".to_string(),
+            alt: "Benchmark chart".to_string(),
+        },
+    ];
+    app.load_article_content(
+        "Image Story".to_string(),
+        "Intro paragraph.\n\n[[PINCER_IMG:0]]\n\nMiddle paragraph.\n\n[[PINCER_IMG:1]]\n\nEnd."
+            .to_string(),
+        images,
+    );
+
+    let img = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        64,
+        32,
+        image::Rgba([40, 180, 220, 255]),
+    ));
+    app.apply_article_image_loaded(
+        0,
+        "https://example.com/a.png".to_string(),
+        img.clone(),
+        None,
+        0,
+    );
+    app.apply_article_image_loaded(1, "https://example.com/b.png".to_string(), img, None, 0);
+
+    let buf = render(&mut app, 100, 32);
+    let text = rendered_text(&buf);
+    assert!(text.contains("2 imgs"), "header must show image count");
+    assert!(
+        text.contains("Figure 1: System diagram"),
+        "inline caption should render below image"
+    );
+    assert!(
+        text.contains('▀') || text.contains('▄'),
+        "halfblocks fallback should render pixel cells in TestBackend"
+    );
+
+    // Open lightbox and step to image 2
+    assert!(app.toggle_image_lightbox());
+    let lb_text = rendered_text(&render(&mut app, 100, 32));
+    assert!(lb_text.contains("Image 1/2"));
+    assert!(lb_text.contains("System diagram"));
+    assert!(lb_text.contains("Halfblocks"));
+
+    app.step_image_lightbox(1);
+    let lb2_text = rendered_text(&render(&mut app, 100, 32));
+    assert!(lb2_text.contains("Image 2/2"));
+    assert!(lb2_text.contains("Benchmark chart"));
+
+    // ANSI theme must disable pixel images and never emit Color::Rgb
+    app.theme = Theme::Ansi;
+    let ansi_lb = render(&mut app, 100, 32);
+    assert_no_rgb(&ansi_lb);
+    app.close_image_lightbox();
+    let ansi_article = render(&mut app, 100, 32);
+    assert_no_rgb(&ansi_article);
+    assert!(rendered_text(&ansi_article).contains("Image 1: System diagram"));
+
+    // Toggle images off/on
+    app.theme = Theme::Dark;
+    assert!(!app.toggle_images_enabled());
+    let off_text = rendered_text(&render(&mut app, 100, 32));
+    assert!(off_text.contains("Image 1: System diagram"));
+    assert!(app.toggle_images_enabled());
+}
+
+fn assert_no_rgb(buf: &Buffer) {
+    use ratatui::style::Color;
+    for y in 0..buf.area().height {
+        for x in 0..buf.area().width {
+            let style = buf[(x, y)].style();
+            for color in [style.fg, style.bg].into_iter().flatten() {
+                assert!(
+                    !matches!(color, Color::Rgb(_, _, _)),
+                    "ANSI theme must not emit truecolor at ({x},{y}): {color:?}"
+                );
+            }
+        }
+    }
+}
