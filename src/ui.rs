@@ -7,7 +7,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{
         Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Scrollbar,
-        ScrollbarOrientation, ScrollbarState,
+        ScrollbarOrientation, ScrollbarState, Wrap,
     },
     Frame,
 };
@@ -1123,12 +1123,13 @@ fn draw_story_preview(f: &mut Frame, app: &mut App, area: Rect, palette: &Palett
         Style::default().fg(palette.border),
     )));
 
-    // Body preview: self-post description -> cached article excerpt -> cached top comments -> quick actions
-    let max_body_lines = inner.height.saturating_sub(lines.len() as u16 + 1) as usize;
+    // Body preview: self-post description -> cached article excerpt -> cached top comments -> quick actions.
+    // Do not clip to viewport height so `{`/`}` and mouse wheel can scroll long previews.
+    const MAX_PREVIEW_BODY_LINES: usize = 200;
     if !story.description_plain.trim().is_empty() {
         for wrapped in crate::app::wrap_plain_text(story.description_plain.trim(), width)
             .into_iter()
-            .take(max_body_lines)
+            .take(MAX_PREVIEW_BODY_LINES)
         {
             lines.push(Line::from(Span::styled(
                 format!(" {wrapped}"),
@@ -1145,26 +1146,30 @@ fn draw_story_preview(f: &mut Frame, app: &mut App, area: Rect, palette: &Palett
         for wrapped in crate::app::wrap_plain_text(&article.text, width)
             .into_iter()
             .filter(|l| crate::api::parse_article_image_marker(l).is_none())
-            .take(max_body_lines.saturating_sub(1))
+            .take(MAX_PREVIEW_BODY_LINES)
         {
             lines.push(Line::from(Span::styled(
                 format!(" {wrapped}"),
                 Style::default().fg(palette.text),
             )));
         }
-    } else if let Some(detail) = app.cached_story_detail(story.feed, &story.short_id) {
+    } else if let Some(detail) = app
+        .cached_preview_detail(story.feed, &story.short_id)
+        .filter(|d| d.comments.iter().any(|c| !c.is_deleted))
+    {
+        let total_hint = story.comment_count.max(detail.comments.len() as i32);
         lines.push(Line::from(Span::styled(
-            format!(" Cached top comments ({} total):", detail.comments.len()),
+            format!(" Top comments ({total_hint} total):"),
             Style::default()
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
         )));
         let mut used = 1usize;
-        for c in detail.comments.iter().filter(|c| !c.is_deleted).take(3) {
-            if used + 2 >= max_body_lines {
+        for c in detail.comments.iter().filter(|c| !c.is_deleted).take(8) {
+            if used >= MAX_PREVIEW_BODY_LINES {
                 break;
             }
-            lines.push(Line::from(vec![
+            let mut header_spans = vec![
                 Span::raw(" "),
                 Span::styled(
                     c.commenting_user.clone(),
@@ -1172,14 +1177,20 @@ fn draw_story_preview(f: &mut Frame, app: &mut App, area: Rect, palette: &Palett
                         .fg(palette.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(format!(" ({})", c.score), palette.score_style(c.score)),
-            ]));
+            ];
+            if c.score != 0 {
+                header_spans.push(Span::styled(
+                    format!(" ({})", c.score),
+                    palette.score_style(c.score),
+                ));
+            }
+            lines.push(Line::from(header_spans));
             used += 1;
             for wrapped in crate::app::wrap_plain_text(&c.comment_plain, width)
                 .into_iter()
-                .take(3)
+                .take(12)
             {
-                if used >= max_body_lines {
+                if used >= MAX_PREVIEW_BODY_LINES {
                     break;
                 }
                 lines.push(Line::from(Span::styled(
@@ -1188,7 +1199,7 @@ fn draw_story_preview(f: &mut Frame, app: &mut App, area: Rect, palette: &Palett
                 )));
                 used += 1;
             }
-            if used < max_body_lines {
+            if used < MAX_PREVIEW_BODY_LINES {
                 lines.push(Line::from(""));
                 used += 1;
             }
@@ -1242,13 +1253,34 @@ fn draw_story_preview(f: &mut Frame, app: &mut App, area: Rect, palette: &Palett
         ]));
     }
 
-    let max_scroll = lines.len().saturating_sub(inner.height as usize);
+    let total_lines = lines.len();
+    let viewport = inner.height as usize;
+    let max_scroll = total_lines.saturating_sub(viewport);
     let scroll = app.preview_scroll.min(max_scroll);
     app.preview_scroll = scroll;
     f.render_widget(
         Paragraph::new(lines).scroll((scroll.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
+    if total_lines > viewport && viewport > 0 {
+        let mut scrollbar_state = ScrollbarState::new(total_lines)
+            .position(scroll)
+            .viewport_content_length(viewport);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .thumb_style(Style::default().fg(palette.accent))
+                .track_style(Style::default().fg(palette.border)),
+            area.inner(Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut scrollbar_state,
+        );
+    }
 }
 
 fn build_compact_story_items<'a>(
@@ -1548,7 +1580,9 @@ fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
             "or Esc to go back.",
             Style::default().fg(palette.muted),
         )));
-        let error = Paragraph::new(lines).block(rounded_block(palette).title(title_line));
+        let error = Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(rounded_block(palette).title(title_line));
         f.render_widget(error, area);
         return;
     }

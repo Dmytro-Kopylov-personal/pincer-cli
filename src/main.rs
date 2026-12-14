@@ -86,6 +86,7 @@ struct PreviewCommentsResult {
     feed: api::Feed,
     short_id: String,
     detail: api::StoryDetail,
+    is_full: bool,
 }
 
 /// Input-related settings bundled to keep the key handler signature small.
@@ -411,9 +412,10 @@ fn run(
             } else if let Some(story) = app.selected_story().cloned() {
                 let key = story.key();
                 let needs_fetch = story.description_plain.trim().is_empty()
+                    && story.comment_count > 0
                     && !matches!(story.feed.source(), Some(api::Source::Rss) | None)
                     && app
-                        .cached_story_detail(story.feed, &story.short_id)
+                        .cached_preview_detail(story.feed, &story.short_id)
                         .is_none()
                     && app.cached_article(story.feed, &story.short_id).is_none()
                     && preview_requested_key.as_deref() != Some(key.as_str())
@@ -424,16 +426,14 @@ fn run(
                     let feed = story.feed;
                     let short_id = story.short_id.clone();
                     thread::spawn(move || {
-                        let res = if matches!(feed.source(), Some(api::Source::HackerNews)) {
-                            api::fetch_story_detail_progressive(feed, &short_id, 6, 6, |_| {})
-                        } else {
-                            api::fetch_story_detail(feed, &short_id)
-                        };
+                        let is_full = matches!(feed.source(), Some(api::Source::Lobsters));
+                        let res = api::fetch_story_detail_preview(feed, &short_id, 6);
                         if let Ok(detail) = res {
                             let _ = sender.send(PreviewCommentsResult {
                                 feed,
                                 short_id,
                                 detail,
+                                is_full,
                             });
                         }
                     });
@@ -1494,7 +1494,8 @@ fn open_article_for_story(
     let feed = story.feed;
     app.set_current_story(story);
     app.mark_story_read(feed, &short_id);
-    let is_local_text = url.is_empty() || url == comments_url;
+    let is_local_text =
+        url.is_empty() || (!matches!(feed.source(), Some(api::Source::Rss)) && url == comments_url);
 
     app.begin_article(feed, short_id.clone(), title.clone());
     if is_local_text {
@@ -1601,11 +1602,17 @@ fn apply_article_load_results(
     loop {
         match article_rx.try_recv() {
             Ok(loaded) => {
-                // Only apply results for the story whose article view is
-                // currently open; stale fetches are dropped.
-                if app.article_story_feed != Some(loaded.feed)
-                    || app.article_story_short_id.as_deref() != Some(loaded.short_id.as_str())
-                {
+                // Only apply UI updates when the user is still waiting on this
+                // exact article in Article view; if they pressed Esc, silently
+                // cache successful fetches without yanking them back.
+                let is_current = matches!(app.current_view(), View::Article)
+                    && app.article_loading
+                    && app.article_story_feed == Some(loaded.feed)
+                    && app.article_story_short_id.as_deref() == Some(loaded.short_id.as_str());
+                if !is_current {
+                    if let Ok(article) = loaded.result {
+                        app.cache_article(loaded.feed, loaded.short_id, article);
+                    }
                     continue;
                 }
                 app.clear_article_loading();
@@ -1846,6 +1853,10 @@ fn open_comments_in_browser(app: &mut App) {
     let feed = story.feed;
     let short_id = story.short_id.clone();
     let url = story.comments_url.clone();
+    if url.is_empty() {
+        app.status = String::from("No comments thread for this story; press o to open in browser");
+        return;
+    }
     if open_web_url(
         app,
         &url,
@@ -2080,9 +2091,22 @@ fn apply_global_search_results(app: &mut App, search_rx: &Receiver<GlobalSearchR
 
 fn apply_preview_results(app: &mut App, preview_rx: &Receiver<PreviewCommentsResult>) {
     while let Ok(loaded) = preview_rx.try_recv() {
-        app.cache_story_detail(loaded.feed, loaded.short_id, loaded.detail);
+        if loaded.is_full {
+            app.cache_story_detail(loaded.feed, loaded.short_id, loaded.detail);
+        } else {
+            app.cache_preview_detail(loaded.feed, loaded.short_id, loaded.detail);
+        }
         app.mark_needs_redraw();
     }
+}
+
+fn hash_url_id(url: &str) -> String {
+    let mut hash: u64 = 14695981039346656037;
+    for b in url.bytes() {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(1099511628211);
+    }
+    format!("link_{hash:016x}")
 }
 
 fn open_url_in_article_reader(
@@ -2093,7 +2117,7 @@ fn open_url_in_article_reader(
     image_tx: &Sender<ArticleImageLoadResult>,
 ) {
     let synthetic = api::Story {
-        short_id: format!("link_{}", url.len()),
+        short_id: hash_url_id(url),
         title: if label.trim().is_empty() {
             url.to_string()
         } else {
@@ -2106,7 +2130,7 @@ fn open_url_in_article_reader(
         submitter_user: String::new(),
         comments_url: String::new(),
         description_plain: String::new(),
-        feed: app.feed,
+        feed: api::Feed::All,
     };
     open_article_for_story(app, synthetic, article_tx, image_tx);
 }

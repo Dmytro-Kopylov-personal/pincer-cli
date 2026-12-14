@@ -256,6 +256,8 @@ pub struct App {
     article_cache_order: VecDeque<String>,
     comments_cache: HashMap<String, StoryDetail>,
     comments_cache_order: VecDeque<String>,
+    preview_comments_cache: HashMap<String, StoryDetail>,
+    preview_comments_cache_order: VecDeque<String>,
     wrapped_comments_width: Option<usize>,
     wrapped_comments: Vec<Vec<String>>,
     collapsed_comment_ids: HashSet<String>,
@@ -358,6 +360,8 @@ impl App {
             article_cache_order: VecDeque::new(),
             comments_cache: HashMap::new(),
             comments_cache_order: VecDeque::new(),
+            preview_comments_cache: HashMap::new(),
+            preview_comments_cache_order: VecDeque::new(),
             wrapped_comments_width: None,
             wrapped_comments: Vec::new(),
             collapsed_comment_ids: HashSet::new(),
@@ -1170,6 +1174,14 @@ impl App {
         self.article_pending_url = None;
     }
 
+    /// Cancels an in-flight article load (e.g. when returning to the story
+    /// list) so late results cannot re-enter Article view or overwrite status.
+    pub fn cancel_article_loading(&mut self) {
+        self.clear_article_loading();
+        self.article_story_feed = None;
+        self.article_story_short_id = None;
+    }
+
     #[must_use]
     pub fn cached_article(&self, feed: Feed, short_id: &str) -> Option<ArticleText> {
         self.article_cache.get(&story_key(feed, short_id)).cloned()
@@ -1659,6 +1671,8 @@ impl App {
         let visible = self.visible_story_count();
         self.nav_mode == NavMode::Infinite
             && !self.bookmarks_view
+            && !self.global_search_view
+            && self.feed != Feed::Rss
             && visible > 0
             && !self.stories_loading
             && self.selected + INFINITE_SCROLL_LOOKAHEAD >= visible
@@ -1672,6 +1686,8 @@ impl App {
     pub fn should_preload_next_page(&self, prefetch_max_pages: u32) -> bool {
         self.nav_mode == NavMode::Infinite
             && !self.bookmarks_view
+            && !self.global_search_view
+            && self.feed != Feed::Rss
             && !self.stories.is_empty()
             && !self.stories_loading
             && self.page < prefetch_max_pages
@@ -1881,10 +1897,35 @@ impl App {
         }
     }
 
+    #[must_use]
+    pub fn cached_preview_detail(&self, feed: Feed, short_id: &str) -> Option<StoryDetail> {
+        let key = story_key(feed, short_id);
+        self.comments_cache
+            .get(&key)
+            .or_else(|| self.preview_comments_cache.get(&key))
+            .cloned()
+    }
+
+    pub fn cache_preview_detail(&mut self, feed: Feed, short_id: String, detail: StoryDetail) {
+        let key = story_key(feed, &short_id);
+        if self.preview_comments_cache.contains_key(&key) {
+            self.preview_comments_cache_order.retain(|id| id != &key);
+        }
+        self.preview_comments_cache.insert(key.clone(), detail);
+        self.preview_comments_cache_order.push_back(key);
+        while self.preview_comments_cache_order.len() > COMMENTS_CACHE_CAPACITY {
+            if let Some(evicted_id) = self.preview_comments_cache_order.pop_front() {
+                self.preview_comments_cache.remove(&evicted_id);
+            }
+        }
+    }
+
     pub fn invalidate_story_cache(&mut self, feed: Feed, short_id: &str) {
         let key = story_key(feed, short_id);
         self.comments_cache.remove(&key);
         self.comments_cache_order.retain(|id| id != &key);
+        self.preview_comments_cache.remove(&key);
+        self.preview_comments_cache_order.retain(|id| id != &key);
     }
 
     #[must_use]
@@ -2226,7 +2267,7 @@ impl App {
         // Cancel any in-flight comments/article load so late results are
         // dropped instead of yanking the user back into that view.
         self.clear_comments_loading();
-        self.clear_article_loading();
+        self.cancel_article_loading();
         self.needs_redraw = true;
     }
 
@@ -3059,6 +3100,47 @@ mod tests {
         assert_eq!(app.current_view(), View::List);
         assert!(!app.article_loading);
         assert!(app.article_pending_url.is_none());
+        assert!(app.article_story_feed.is_none());
+        assert!(app.article_story_short_id.is_none());
+    }
+
+    #[test]
+    fn preview_comments_cache_is_separate_from_full_comments_cache() {
+        let mut app = App::new();
+        app.cache_preview_detail(Feed::HnTop, "42".to_string(), detail_named("preview"));
+        assert!(app.cached_story_detail(Feed::HnTop, "42").is_none());
+        assert_eq!(
+            app.cached_preview_detail(Feed::HnTop, "42")
+                .map(|d| d.title),
+            Some("preview".to_string())
+        );
+
+        app.cache_story_detail(Feed::HnTop, "42".to_string(), detail_named("full"));
+        assert_eq!(
+            app.cached_preview_detail(Feed::HnTop, "42")
+                .map(|d| d.title),
+            Some("full".to_string())
+        );
+
+        app.invalidate_story_cache(Feed::HnTop, "42");
+        assert!(app.cached_preview_detail(Feed::HnTop, "42").is_none());
+    }
+
+    #[test]
+    fn infinite_scroll_guards_global_search_and_rss() {
+        let mut app = App::new();
+        app.nav_mode = NavMode::Infinite;
+        app.stories = vec![story("1", Feed::Hottest, "first")];
+
+        app.global_search_view = true;
+        app.global_search_results = vec![story("2", Feed::HnTop, "search hit")];
+        assert!(!app.needs_more_stories());
+        assert!(!app.should_preload_next_page(20));
+
+        app.global_search_view = false;
+        app.feed = Feed::Rss;
+        assert!(!app.needs_more_stories());
+        assert!(!app.should_preload_next_page(20));
     }
 
     fn detail_named(title: &str) -> StoryDetail {

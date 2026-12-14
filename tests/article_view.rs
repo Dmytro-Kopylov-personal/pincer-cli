@@ -76,6 +76,16 @@ fn article_loading_and_error_states_render_recovery_hints() {
     assert!(text.contains("PDF documents cannot be previewed in the terminal"));
     assert!(text.contains("Press r to retry"));
     assert!(text.contains("Esc to go back"));
+
+    // Long error reasons must wrap inside narrow terminals instead of clipping.
+    app.fail_article(
+        "Error loading article: site blocked automated access (HTTP 403 — press o to open in browser) TAIL_TOKEN_VISIBLE".to_string(),
+    );
+    let narrow_text = rendered_text(&render(&mut app, 44, 20));
+    assert!(
+        narrow_text.contains("TAIL_TOKEN_VISIBLE"),
+        "long article error should wrap instead of clipping:\n{narrow_text}"
+    );
 }
 
 #[test]

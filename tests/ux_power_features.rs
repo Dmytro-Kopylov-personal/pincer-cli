@@ -190,6 +190,63 @@ fn split_pane_preview_renders_story_metadata_cached_comments_and_hit_regions() {
 }
 
 #[test]
+fn split_pane_preview_scrolls_long_content_and_ignores_empty_cached_comments() {
+    let mut app = App::new();
+    let mut long_story = mk_story(
+        "s_long",
+        "Long Self Post",
+        "https://lobste.rs/s/s_long",
+        &["rust"],
+        "alice",
+    );
+    long_story.description_plain = (0..60)
+        .map(|i| format!("Preview body paragraph line {i} with enough detail."))
+        .collect::<Vec<_>>()
+        .join("\n");
+    app.stories = vec![long_story];
+    app.toggle_split_pane();
+
+    let top = render(&mut app, 130, 22);
+    assert!(top.contains("Preview body paragraph line 0"));
+
+    app.scroll_preview(25);
+    let scrolled = render(&mut app, 130, 22);
+    assert!(
+        app.preview_scroll > 0,
+        "preview scroll must not be clamped to 0 for tall preview content"
+    );
+    assert!(
+        scrolled.contains("Preview body paragraph line 30"),
+        "scrolled preview should reveal later lines:\n{scrolled}"
+    );
+
+    // A story with 0 cached comments should show quick actions instead of an empty comments header.
+    let mut empty_comments_story = mk_story(
+        "s_zero",
+        "No Comments Yet",
+        "https://example.com/zero",
+        &["rust"],
+        "bob",
+    );
+    empty_comments_story.comment_count = 0;
+    app.stories = vec![empty_comments_story];
+    app.selected = 0;
+    app.preview_scroll = 0;
+    app.cache_story_detail(
+        Feed::Hottest,
+        "s_zero".to_string(),
+        StoryDetail {
+            title: "No Comments Yet".to_string(),
+            url: "https://example.com/zero".to_string(),
+            comments: Vec::new(),
+        },
+    );
+    let fallback = render(&mut app, 130, 22);
+    assert!(fallback.contains("Open threaded comments"));
+    assert!(!fallback.contains("Top comments (0 total)"));
+}
+
+#[test]
 fn osc52_clipboard_sequence_encodes_direct_and_tmux_payloads() {
     let direct = osc52_clipboard_sequence("https://lobste.rs", false);
     assert_eq!(direct, "\x1b]52;c;aHR0cHM6Ly9sb2JzdGUucnM=\x07");
