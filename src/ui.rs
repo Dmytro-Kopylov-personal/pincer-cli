@@ -2469,8 +2469,22 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
         .bg(palette.warning)
         .add_modifier(Modifier::BOLD);
 
-    let mut lines: Vec<Line> = Vec::with_capacity(layout.total_lines);
+    let total = layout.total_lines;
+    let start = app
+        .comments_scroll()
+        .min(total.saturating_sub(content_height.max(1)));
+    let end = (start + content_height).min(total);
+
+    let mut window: Vec<Line> = Vec::with_capacity(end.saturating_sub(start));
     for span in &layout.spans {
+        let block_start = span.start;
+        let block_end = span.start + span.block_lines();
+        if block_end <= start {
+            continue;
+        }
+        if block_start >= end {
+            break;
+        }
         let actual_index = span.index;
         let c = &app.comments[actual_index];
         let depth = c.depth.min(MAX_THREAD_INDENT_LEVEL);
@@ -2601,15 +2615,12 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
                 line.style = line.style.bg(palette.selected_bg);
             }
         }
-        lines.append(&mut block);
+        let slice_start = start.saturating_sub(block_start);
+        let slice_end = end.saturating_sub(block_start).min(block.len());
+        if slice_start < slice_end {
+            window.extend(block.drain(slice_start..slice_end));
+        }
     }
-
-    let total = lines.len();
-    let start = app
-        .comments_scroll()
-        .min(total.saturating_sub(content_height.max(1)));
-    let end = (start + content_height).min(total);
-    let window: Vec<Line> = lines.drain(start..end).collect();
 
     let mut block = rounded_block(palette).title(title_line);
 

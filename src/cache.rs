@@ -1,11 +1,76 @@
-use crate::api::{Comment, Feed, Story, StoryDetail};
+use crate::api::{is_valid_short_id, Comment, Feed, Story, StoryDetail};
+use crate::state::{read_bounded_file, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime};
 
 const TTL_FRESH: Duration = Duration::from_secs(60);
 const TTL_STALE_MAX: Duration = Duration::from_secs(300);
+const MAX_CACHE_FILE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_DISK_CACHE_FILES: usize = 200;
+const BG_CACHE_QUEUE_CAPACITY: usize = 64;
+
+struct CacheWriteJob {
+    path: PathBuf,
+    json: String,
+}
+
+fn cache_writer() -> Option<&'static SyncSender<CacheWriteJob>> {
+    static WRITER: OnceLock<Option<SyncSender<CacheWriteJob>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<CacheWriteJob>(BG_CACHE_QUEUE_CAPACITY);
+            let spawn = std::thread::Builder::new()
+                .name("pincer-disk-cache".to_string())
+                .spawn(move || {
+                    let mut writes_since_prune = 0usize;
+                    while let Ok(job) = rx.recv() {
+                        let _ = write_atomic(&job.path, &job.json);
+                        writes_since_prune += 1;
+                        if writes_since_prune >= 20 {
+                            writes_since_prune = 0;
+                            if let Some(dir) = job.path.parent() {
+                                prune_cache_dir(dir, MAX_DISK_CACHE_FILES);
+                            }
+                        }
+                    }
+                });
+            spawn.ok().map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn prune_cache_dir(dir: &Path, max_files: usize) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, SystemTime)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let path = e.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                return None;
+            }
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            Some((path, mtime))
+        })
+        .collect();
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|(_, mtime)| *mtime);
+    let to_remove = files.len() - max_files;
+    for (path, _) in files.into_iter().take(to_remove) {
+        let _ = fs::remove_file(path);
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Cached value wrapper
@@ -51,6 +116,9 @@ fn stories_cache_path(feed: Feed, page: u32) -> anyhow::Result<PathBuf> {
 }
 
 fn comments_cache_path(feed: Feed, short_id: &str) -> anyhow::Result<PathBuf> {
+    if !is_valid_short_id(short_id) {
+        anyhow::bail!("invalid story id for disk cache");
+    }
     let dir = cache_dir()?;
     // Source-level, not feed-level: Hottest and Newest share the same story and
     // therefore the same in-memory cache entry.
@@ -65,6 +133,9 @@ fn comments_cache_path(feed: Feed, short_id: &str) -> anyhow::Result<PathBuf> {
 
 /// Legacy path used before comment caches were source-scoped.
 fn legacy_comments_cache_path(short_id: &str) -> anyhow::Result<PathBuf> {
+    if !is_valid_short_id(short_id) {
+        anyhow::bail!("invalid story id for legacy disk cache");
+    }
     let dir = cache_dir()?;
     Ok(dir.join(format!("comments_{short_id}.json")))
 }
@@ -79,24 +150,21 @@ struct SavedStories {
 }
 
 pub fn save_stories_to_disk_bg(feed: Feed, page: u32, stories: Vec<Story>) {
-    std::thread::spawn(move || {
-        let path = match stories_cache_path(feed, page) {
-            Ok(p) => p,
-            Err(_) => return,
-        };
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        let data = SavedStories { stories };
-        if let Ok(json) = serde_json::to_string(&data) {
-            let _ = fs::write(&path, json);
-        }
-    });
+    let Ok(path) = stories_cache_path(feed, page) else {
+        return;
+    };
+    let data = SavedStories { stories };
+    let Ok(json) = serde_json::to_string(&data) else {
+        return;
+    };
+    if let Some(writer) = cache_writer() {
+        let _ = writer.try_send(CacheWriteJob { path, json });
+    }
 }
 
 pub fn load_stories_from_disk(feed: Feed, page: u32) -> Option<CachedStories> {
     let path = stories_cache_path(feed, page).ok()?;
-    let json = fs::read_to_string(path).ok()?;
+    let json = read_bounded_file(&path, MAX_CACHE_FILE_BYTES).ok()?;
     let mut saved: SavedStories = serde_json::from_str(&json).ok()?;
     // Cache files written before per-story source tags existed deserialize the
     // feed as the default. Restore it from the cache key for concrete feeds;
@@ -121,40 +189,33 @@ struct SavedStoryDetail {
 }
 
 pub fn save_comments_to_disk(feed: Feed, short_id: &str, detail: &StoryDetail) {
-    let path = match comments_cache_path(feed, short_id) {
-        Ok(p) => p,
-        Err(_) => return,
+    let Ok(path) = comments_cache_path(feed, short_id) else {
+        return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let data = SavedStoryDetail {
         title: detail.title.clone(),
         url: detail.url.clone(),
         comments: detail.comments.clone(),
     };
     if let Ok(json) = serde_json::to_string(&data) {
-        let _ = fs::write(&path, json);
+        let _ = write_atomic(&path, &json);
     }
 }
 
 pub fn save_comments_to_disk_bg(feed: Feed, short_id: String, detail: &StoryDetail) {
-    let path = match comments_cache_path(feed, &short_id) {
-        Ok(p) => p,
-        Err(_) => return,
+    let Ok(path) = comments_cache_path(feed, &short_id) else {
+        return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let data = SavedStoryDetail {
         title: detail.title.clone(),
         url: detail.url.clone(),
         comments: detail.comments.clone(),
     };
-    if let Ok(json) = serde_json::to_string(&data) {
-        std::thread::spawn(move || {
-            let _ = fs::write(&path, json);
-        });
+    let Ok(json) = serde_json::to_string(&data) else {
+        return;
+    };
+    if let Some(writer) = cache_writer() {
+        let _ = writer.try_send(CacheWriteJob { path, json });
     }
 }
 
@@ -163,11 +224,29 @@ pub fn load_comments_from_disk(feed: Feed, short_id: &str) -> Option<StoryDetail
         .ok()
         .filter(|path| path.exists())
         .or_else(|| legacy_comments_cache_path(short_id).ok())?;
-    let json = fs::read_to_string(path).ok()?;
+    let json = read_bounded_file(&path, MAX_CACHE_FILE_BYTES).ok()?;
     let saved: SavedStoryDetail = serde_json::from_str(&json).ok()?;
     Some(StoryDetail {
         title: saved.title,
         url: saved.url,
         comments: saved.comments,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{comments_cache_path, legacy_comments_cache_path};
+    use crate::api::Feed;
+
+    #[test]
+    fn cache_paths_reject_traversal_and_invalid_ids() {
+        assert!(comments_cache_path(Feed::Hottest, "abc123").is_ok());
+        assert!(comments_cache_path(Feed::Hottest, "x/../../config").is_err());
+        assert!(comments_cache_path(Feed::Hottest, "..").is_err());
+        assert!(comments_cache_path(Feed::Hottest, "a/b").is_err());
+        assert!(comments_cache_path(Feed::Hottest, "a\\b").is_err());
+        assert!(comments_cache_path(Feed::Hottest, "id\0evil").is_err());
+        assert!(comments_cache_path(Feed::Hottest, "").is_err());
+        assert!(legacy_comments_cache_path("../../etc/passwd").is_err());
+    }
 }

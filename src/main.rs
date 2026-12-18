@@ -1,8 +1,8 @@
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
-        MouseEvent, MouseEventKind,
+        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
+        MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -19,7 +19,7 @@ use pincer_cli::state;
 use pincer_cli::ui;
 use ratatui::{backend::CrosstermBackend, layout::Size, Terminal};
 use ratatui_image::{picker::Picker, sliced::SlicedProtocol, Resize};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::thread;
 use std::time::Duration;
@@ -136,23 +136,14 @@ fn main() -> Result<()> {
         }
     }
 
-    // Detect terminal graphics protocol (Ghostty -> Kitty, iTerm2 -> iTerm2,
-    // Sixel, or Halfblocks fallback) before enabling our own raw mode.
-    let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
-
-    enable_raw_mode()?;
-    let _terminal_restore = TerminalRestore;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
     let mut app = App::new();
-    app.set_image_picker(picker);
     let loaded_config = match config::load_config() {
         Ok(cfg) => cfg,
         Err(e) => {
-            app.status = format!("Config load warning: {}", e);
+            app.status = format!(
+                "Config load warning: {}",
+                api::sanitize_single_line_text(&e.to_string())
+            );
             None
         }
     };
@@ -171,6 +162,24 @@ fn main() -> Result<()> {
     });
     app.feed = settings.startup_feed;
     app.page = settings.startup_page;
+
+    // Detect terminal graphics protocol only when images are enabled and stdio
+    // is a real TTY (avoids probing stdio or toggling tmux allow-passthrough
+    // unnecessarily when images are disabled).
+    let picker = if settings.images && io::stdin().is_terminal() && io::stdout().is_terminal() {
+        Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
+    } else {
+        Picker::halfblocks()
+    };
+    app.set_image_picker(picker);
+
+    enable_raw_mode()?;
+    let _terminal_restore = TerminalRestore;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend)?;
+
     let mut restored_selection: Option<usize> = None;
     let mut restored_story: Option<String> = None;
     let mut recent_story_keys: Vec<String> = Vec::new();
@@ -184,6 +193,7 @@ fn main() -> Result<()> {
             restored_story = saved.selected_story;
             app.hide_read = saved.hide_read;
             recent_story_keys = saved.recent_story_keys;
+            recent_story_keys.truncate(10);
             app.load_read_history(saved.read_stories);
             app.load_bookmarks(saved.bookmarks);
             if loaded_config
@@ -206,7 +216,12 @@ fn main() -> Result<()> {
             }
         }
         Ok(None) => {}
-        Err(e) => app.status = format!("State load warning: {}", e),
+        Err(e) => {
+            app.status = format!(
+                "State load warning: {}",
+                api::sanitize_single_line_text(&e.to_string())
+            );
+        }
     }
     // Preload recently viewed comments from disk.
     for key in &recent_story_keys {
@@ -461,6 +476,15 @@ fn run(
         if had_input {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        if matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+                            app.request_quit();
+                        }
+                        continue;
+                    }
+                    if key.modifiers.contains(KeyModifiers::ALT) {
+                        continue;
+                    }
                     handle_key(
                         app,
                         key.code,
@@ -1083,6 +1107,9 @@ fn refresh_current_comments(
     comments_tx: &Sender<CommentsLoadResult>,
     settings: settings::RuntimeSettings,
 ) {
+    if app.comments_loading {
+        return;
+    }
     let Some(story) = app.current_story().cloned() else {
         app.status = String::from("No story open");
         return;
@@ -1162,6 +1189,9 @@ fn refresh_stories(
     }
 
     let had_cache = use_cache && app.cached_stories(app.feed, app.page).is_some();
+    if had_cache && app.background_refreshing {
+        return;
+    }
     let request_id = if had_cache {
         // Silent background refresh — we already showed cached content
         app.background_refreshing = true;
@@ -1472,6 +1502,9 @@ fn refresh_current_article(
     article_tx: &Sender<ArticleLoadResult>,
     image_tx: &Sender<ArticleImageLoadResult>,
 ) {
+    if app.article_loading {
+        return;
+    }
     let Some(story) = app.current_story().cloned() else {
         app.status = String::from("No article open");
         return;
@@ -1697,7 +1730,7 @@ fn parse_story_key(key: &str) -> Option<(api::Feed, &str)> {
         "hn" => api::Feed::HnTop,
         _ => return None,
     };
-    (!short_id.is_empty()).then_some((feed, short_id))
+    api::is_valid_short_id(short_id).then_some((feed, short_id))
 }
 
 fn persist_state(app: &App) -> Result<()> {
@@ -1803,20 +1836,24 @@ fn story_for_open(app: &App) -> Option<&api::Story> {
     }
 }
 
-/// Opens a provider-supplied URL only when it is HTTP(S). Returns true when the
-/// OS opener accepted it.
+/// Opens a provider-supplied URL only when it is a canonical HTTP(S) URL
+/// free of control characters or raw whitespace. Passes the normalized URL to
+/// the OS opener. Returns true when accepted.
 fn open_web_url(app: &mut App, url: &str, opened: &str, error_prefix: &str) -> bool {
-    if !api::is_web_url(url) {
+    let Some(canonical) = api::normalize_web_url(url) else {
         app.status = String::from("Refusing to open a non-HTTP(S) URL");
         return false;
-    }
-    match open::that(url) {
+    };
+    match open::that(&canonical) {
         Ok(_) => {
             app.status = opened.to_string();
             true
         }
         Err(error) => {
-            app.status = format!("{error_prefix}: {error}");
+            app.status = format!(
+                "{error_prefix}: {}",
+                api::sanitize_single_line_text(&error.to_string())
+            );
             false
         }
     }
@@ -1927,18 +1964,26 @@ fn copy_current_link(app: &mut App) {
 }
 
 fn copy_url_to_clipboard(app: &mut App, url: &str, label: &str) {
-    let in_tmux = std::env::var("TMUX").is_ok_and(|v| !v.is_empty());
-    let seq = osc52_clipboard_sequence(url, in_tmux);
+    let Some(canonical) = api::normalize_web_url(url) else {
+        app.status = String::from("Refusing to copy a non-HTTP(S) URL");
+        return;
+    };
+    let in_tmux = std::env::var("TMUX").is_ok_and(|v| !v.is_empty())
+        && std::env::var("TERM").is_ok_and(|t| t.starts_with("tmux") || t.starts_with("screen"));
+    let seq = osc52_clipboard_sequence(&canonical, in_tmux);
     let mut stdout = io::stdout();
     match stdout
         .write_all(seq.as_bytes())
         .and_then(|_| stdout.flush())
     {
         Ok(()) => {
-            app.status = format!("Copied {label}: {url}");
+            app.status = format!("Copied {label}: {canonical}");
         }
         Err(err) => {
-            app.status = format!("Error copying {label}: {err}");
+            app.status = format!(
+                "Error copying {label}: {}",
+                api::sanitize_single_line_text(&err.to_string())
+            );
         }
     }
 }
@@ -2072,6 +2117,9 @@ fn handle_mouse(
 }
 
 fn start_global_hn_search(app: &mut App, query: String, search_tx: &Sender<GlobalSearchResult>) {
+    if app.global_search_loading && app.global_search_query.as_deref() == Some(query.as_str()) {
+        return;
+    }
     app.begin_global_search_fetch(query.clone());
     let sender = search_tx.clone();
     thread::spawn(move || {

@@ -118,7 +118,8 @@ while true; do
 
   echo
   read -r -p "Fix issues, then press Enter to rerun (q to quit): " answer
-  if [[ "${answer,,}" == "q" ]]; then
+  answer_lower="$(printf '%s' "$answer" | tr '[:upper:]' '[:lower:]')"
+  if [[ "$answer_lower" == "q" ]]; then
     exit 1
   fi
 done

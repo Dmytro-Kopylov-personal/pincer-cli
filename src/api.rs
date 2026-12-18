@@ -1,12 +1,14 @@
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
-use std::io::{Read, Write};
+use std::collections::HashSet;
+use std::io::{Cursor, Read, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
 use std::process::{Command, Stdio};
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const USER_AGENT: &str =
     "pincer-cli (terminal news client; https://github.com/Dmytro-Kopylov-personal/pincer-cli)";
@@ -15,8 +17,28 @@ const HN_PAGE_SIZE: usize = 25;
 const MAX_ARTICLE_HTML_BYTES: usize = 5 * 1024 * 1024;
 /// Upper bound for PDF downloads for in-terminal text extraction.
 const MAX_ARTICLE_PDF_BYTES: usize = 15 * 1024 * 1024;
+/// Upper bound for extracted PDF text (both pdftotext stdout and pure-Rust fallback).
+const MAX_PDF_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of PDF content streams inspected by the pure-Rust fallback.
+const MAX_PDF_STREAMS: usize = 2_048;
+/// Timeout for the external `pdftotext` helper subprocess.
+const PDFTOTEXT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for a single article image download.
 const MAX_ARTICLE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Maximum decoded image dimensions accepted before decoding pixel buffers.
+const MAX_IMAGE_DIMENSION: u32 = 4096;
+/// Maximum pixel allocation allowed by `image` decoder (64 MiB).
+const MAX_IMAGE_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+/// Maximum image dimension retained in memory for terminal inline/lightbox display.
+const MAX_RETAINED_IMAGE_DIM: u32 = 1600;
+/// Maximum URL length accepted for web opening, fetching, and clipboard copy.
+pub const MAX_WEB_URL_LEN: usize = 32_768;
+/// Maximum HN comment tree recursion depth.
+const MAX_HN_COMMENT_DEPTH: usize = 64;
+/// Maximum total HN comments collected for a single thread.
+const MAX_HN_COMMENTS: usize = 4_000;
+/// Maximum DOM elements parsed by readability.
+const MAX_READABILITY_ELEMENTS: usize = 100_000;
 /// Maximum number of images extracted per article.
 pub const MAX_ARTICLE_IMAGES: usize = 8;
 /// Maximum number of links surfaced in the inline link picker.
@@ -243,14 +265,15 @@ pub fn parse_article_image_marker(line: &str) -> Option<usize> {
 /// per the runtime config; 4xx responses, bot challenges, unsupported binary
 /// types, and extraction failures fail fast.
 pub fn fetch_article(url: &str) -> anyhow::Result<ArticleText> {
-    let pdf_hint = is_pdf_url(url);
+    let canonical = validate_public_web_url(url)?;
+    let pdf_hint = is_pdf_url(&canonical);
     if !pdf_hint {
-        validate_article_url_extension(url)?;
+        validate_article_url_extension(&canonical)?;
     }
-    match fetch_article_payload_with_retry(url, pdf_hint)? {
-        FetchedArticlePayload::Html(html) => extract_article_text(&html, url),
+    match fetch_article_payload_with_retry(&canonical, pdf_hint)? {
+        FetchedArticlePayload::Html(html) => extract_article_text(&html, &canonical),
         FetchedArticlePayload::PlainText(text) => extract_plain_article_text(&text),
-        FetchedArticlePayload::Pdf(bytes) => extract_pdf_text(&bytes, url),
+        FetchedArticlePayload::Pdf(bytes) => extract_pdf_text(&bytes, &canonical),
     }
 }
 
@@ -360,7 +383,7 @@ pub fn decompress_http_bytes(
     if is_gzip {
         let mut out = Vec::new();
         let read_res = GzDecoder::new(bytes.as_slice())
-            .take((max_bytes + 1) as u64)
+            .take(max_bytes.saturating_add(1) as u64)
             .read_to_end(&mut out);
         match read_res {
             Ok(_) => {
@@ -381,7 +404,7 @@ pub fn decompress_http_bytes(
     if enc.contains("deflate") {
         let mut out = Vec::new();
         if ZlibDecoder::new(bytes.as_slice())
-            .take((max_bytes + 1) as u64)
+            .take(max_bytes.saturating_add(1) as u64)
             .read_to_end(&mut out)
             .is_ok()
             && !out.is_empty()
@@ -393,7 +416,7 @@ pub fn decompress_http_bytes(
         }
         out.clear();
         DeflateDecoder::new(bytes.as_slice())
-            .take((max_bytes + 1) as u64)
+            .take(max_bytes.saturating_add(1) as u64)
             .read_to_end(&mut out)
             .map_err(|err| anyhow::anyhow!("failed to decompress deflate response: {err}"))?;
         if out.len() > max_bytes {
@@ -421,7 +444,8 @@ fn read_response_bytes(
         }
     }
     let mut bytes = Vec::new();
-    resp.take((max_bytes + 1) as u64).read_to_end(&mut bytes)?;
+    resp.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)?;
     if bytes.len() > max_bytes {
         anyhow::bail!("{too_large_msg}");
     }
@@ -459,16 +483,122 @@ fn validate_raw_article_bytes(bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Strips ASCII/C1 terminal control characters (notably ESC `\x1b`) while
-/// preserving newlines and tabs so untrusted pages cannot corrupt the TUI.
-fn sanitize_terminal_text(text: &str) -> String {
-    text.chars()
-        .filter(|&ch| {
-            ch == '\n'
-                || ch == '\t'
-                || (!ch.is_control() && !(('\u{0080}'..='\u{009f}').contains(&ch)))
+fn is_unsafe_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strips full ANSI CSI/OSC/ESC sequences, ASCII/C1 control characters, and
+/// Unicode Bidi override / zero-width spoofing characters while preserving
+/// newlines and tabs in multiline mode.
+#[must_use]
+pub fn sanitize_terminal_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                // CSI sequence: ESC [ ... <final byte 0x40..=0x7E>
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                // OSC / DCS / APC / PM / SOS: terminated by BEL or ST (ESC \)
+                Some(']' | 'P' | '_' | '^' | 'X') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                // 2-byte ESC sequence
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\n' || ch == '\t' {
+            out.push(ch);
+            continue;
+        }
+        if ch.is_control() || ('\u{0080}'..='\u{009f}').contains(&ch) || is_unsafe_format_char(ch) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Sanitizes untrusted text intended for single-line UI fields (titles,
+/// usernames, tags, status/error bars) by stripping ANSI/CSI/OSC sequences,
+/// controls, Bidi overrides, and collapsing newlines/tabs into spaces.
+#[must_use]
+pub fn sanitize_single_line_text(text: &str) -> String {
+    sanitize_terminal_text(text)
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                ch
+            }
         })
-        .collect()
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn sanitize_story(story: &mut Story) {
+    story.title = sanitize_single_line_text(&story.title);
+    story.submitter_user = sanitize_single_line_text(&story.submitter_user);
+    story.tags = story
+        .tags
+        .iter()
+        .map(|t| sanitize_single_line_text(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    story.description_plain = sanitize_terminal_text(&story.description_plain);
+    story.url = sanitize_single_line_text(&story.url);
+    story.comments_url = sanitize_single_line_text(&story.comments_url);
+}
+
+fn sanitize_story_detail(detail: &mut StoryDetail) {
+    detail.title = sanitize_single_line_text(&detail.title);
+    detail.url = sanitize_single_line_text(&detail.url);
+    for c in &mut detail.comments {
+        c.commenting_user = sanitize_single_line_text(&c.commenting_user);
+        c.comment_plain = sanitize_terminal_text(&c.comment_plain);
+    }
+}
+
+/// Validates a provider story/comment identifier against a strict ASCII
+/// allowlist so untrusted IDs cannot traverse cache paths or inject URL
+/// path/query/fragment segments.
+#[must_use]
+pub fn is_valid_short_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn looks_like_binary_text(text: &str) -> bool {
@@ -537,7 +667,8 @@ pub fn extract_pdf_text(bytes: &[u8], url: &str) -> anyhow::Result<ArticleText> 
             u.path_segments()
                 .and_then(|mut s| s.next_back())
                 .filter(|seg| !seg.is_empty())
-                .map(|seg| seg.to_string())
+                .map(sanitize_single_line_text)
+                .filter(|seg| !seg.is_empty())
         })
         .unwrap_or_else(|| "PDF Document".to_string());
     let links = extract_web_urls(&cleaned);
@@ -557,14 +688,59 @@ fn extract_pdf_via_pdftotext(bytes: &[u8]) -> Option<String> {
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(bytes);
-    }
-    let output = child.wait_with_output().ok()?;
-    if !output.status.success() {
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take()?;
+
+    let mut out_bytes = Vec::new();
+    let failed = thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(bytes);
+            }
+        });
+        let reader = scope.spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout
+                .take(MAX_PDF_TEXT_BYTES.saturating_add(1) as u64)
+                .read_to_end(&mut buf);
+            buf
+        });
+
+        let deadline = Instant::now() + PDFTOTEXT_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let _ = writer.join();
+                    out_bytes = reader.join().unwrap_or_default();
+                    return !status.success();
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(25));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+            }
+        }
+        let _ = writer.join();
+        let _ = reader.join();
+        true
+    });
+
+    if failed || out_bytes.is_empty() {
         return None;
     }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+    if out_bytes.len() > MAX_PDF_TEXT_BYTES {
+        out_bytes.truncate(MAX_PDF_TEXT_BYTES);
+    }
+    Some(String::from_utf8_lossy(&out_bytes).into_owned())
 }
 
 /// Lightweight pure-Rust fallback PDF text extractor: scans content streams
@@ -573,7 +749,8 @@ fn extract_pdf_via_pdftotext(bytes: &[u8]) -> Option<String> {
 fn extract_pdf_pure_rust(bytes: &[u8]) -> String {
     let mut out = String::new();
     let mut pos = 0usize;
-    while pos < bytes.len() {
+    let mut streams_seen = 0usize;
+    while pos < bytes.len() && out.len() < MAX_PDF_TEXT_BYTES && streams_seen < MAX_PDF_STREAMS {
         let Some(rel_start) = find_subslice(&bytes[pos..], b"stream") else {
             break;
         };
@@ -592,6 +769,7 @@ fn extract_pdf_pure_rust(bytes: &[u8]) -> String {
         };
         let stream_slice = &bytes[data_start..data_start + rel_end];
         pos = data_start + rel_end + 9;
+        streams_seen += 1;
 
         let decoded_buf;
         let content: &[u8] = if let Some(inflated) = try_inflate_pdf_stream(stream_slice) {
@@ -644,7 +822,7 @@ fn try_inflate_pdf_stream(raw: &[u8]) -> Option<Vec<u8>> {
 fn extract_text_operators(content: &[u8], out: &mut String) {
     let mut i = 0usize;
     let mut in_text = false;
-    while i < content.len() {
+    while i < content.len() && out.len() < MAX_PDF_TEXT_BYTES {
         if !in_text {
             if content[i..].starts_with(b"BT")
                 && (i == 0 || content[i - 1].is_ascii_whitespace())
@@ -813,14 +991,15 @@ fn extract_images_and_marked_text(
         if !seen_links.insert(url.clone()) {
             continue;
         }
-        let raw_label = sanitize_terminal_text(&a.text()).trim().to_string();
+        let raw_label = sanitize_single_line_text(&a.text());
         let label = if raw_label.is_empty() {
             url::Url::parse(&url)
                 .ok()
                 .and_then(|u| {
                     u.host_str()
-                        .map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())
+                        .map(|h| sanitize_single_line_text(h.strip_prefix("www.").unwrap_or(h)))
                 })
+                .filter(|h| !h.is_empty())
                 .unwrap_or_else(|| url.clone())
         } else {
             raw_label.chars().take(72).collect()
@@ -862,11 +1041,13 @@ fn extract_images_and_marked_text(
         }
         let alt = node
             .attr("alt")
-            .map(|s| sanitize_terminal_text(&s).trim().to_string())
+            .map(|s| sanitize_single_line_text(&s))
             .unwrap_or_default();
         let idx = images.len();
         images.push(ArticleImage { url: resolved, alt });
-        node.replace_with_html(format!("<p>\n{ARTICLE_IMAGE_MARKER_PREFIX}{idx}]]\n</p>"));
+        // Use a temporary non-spoofable internal marker first so literal
+        // `[[PINCER_IMG:...]]` strings in untrusted page text can be neutralized.
+        node.replace_with_html(format!("<p>\n__PINCER_REAL_IMG_{idx}__\n</p>"));
         replaced_any = true;
     }
 
@@ -877,6 +1058,16 @@ fn extract_images_and_marked_text(
     } else {
         sanitize_terminal_text(fallback_text).trim().to_string()
     };
+    // Neutralize any spoofed sentinel markers that came from untrusted page text,
+    // then restore only the markers we legitimately inserted above.
+    body = body.replace(ARTICLE_IMAGE_MARKER_PREFIX, "[PINCER_IMG:");
+    if replaced_any {
+        for idx in 0..images.len() {
+            let tmp = format!("__PINCER_REAL_IMG_{idx}__");
+            let real = format!("{ARTICLE_IMAGE_MARKER_PREFIX}{idx}]]");
+            body = body.replace(&tmp, &real);
+        }
+    }
 
     if let Some(hero_url) = lead_candidate {
         if images.len() < MAX_ARTICLE_IMAGES && seen_urls.insert(hero_url.clone()) {
@@ -897,15 +1088,14 @@ fn extract_images_and_marked_text(
 }
 
 /// Downloads and decodes a single raster image for the article reader.
-/// Enforces HTTP(S), raster `image/*` content type, a 5 MB byte cap, and
-/// sane pixel dimensions so hostile/corrupt images cannot blow up memory.
+/// Enforces public HTTP(S), raster `image/*` content type, a 5 MB byte cap,
+/// pre-decode dimension & allocation limits (defending against decompression
+/// bombs), and downscales huge bitmaps before retaining them in memory.
 pub fn fetch_article_image(url: &str) -> anyhow::Result<image::DynamicImage> {
-    if !is_web_url(url) {
-        anyhow::bail!("refusing non-HTTP(S) image URL");
-    }
+    let canonical = validate_public_web_url(url)?;
     let client = http_client()?;
     let resp = client
-        .get(url)
+        .get(&canonical)
         .header(
             reqwest::header::ACCEPT,
             "image/webp,image/png,image/jpeg,image/gif,*/*;q=0.5",
@@ -929,16 +1119,42 @@ pub fn fetch_article_image(url: &str) -> anyhow::Result<image::DynamicImage> {
         }
     }
     let bytes = read_response_bytes(resp, MAX_ARTICLE_IMAGE_BYTES, false, "image is too large")?;
-    let decoded = image::load_from_memory(&bytes)
-        .map_err(|err| anyhow::anyhow!("image decode failed: {err}"))?;
-    let (w, h) = (decoded.width(), decoded.height());
+    decode_bounded_image(&bytes)
+}
+
+/// Decodes raster image bytes with strict pre-decode dimension and memory
+/// allocation limits, rejecting tiny icons and decompression bombs.
+pub fn decode_bounded_image(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
+    let dim_reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| anyhow::anyhow!("image format detection failed: {err}"))?;
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|err| anyhow::anyhow!("image header decode failed: {err}"))?;
     if w < 16 || h < 16 {
         anyhow::bail!("ignoring tiny icon ({w}x{h})");
     }
-    if w > 8192 || h > 8192 {
+    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
         anyhow::bail!("image dimensions too large ({w}x{h})");
     }
-    Ok(decoded)
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
+
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| anyhow::anyhow!("image format detection failed: {err}"))?;
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
+        .map_err(|err| anyhow::anyhow!("image decode failed: {err}"))?;
+    if decoded.width() > MAX_RETAINED_IMAGE_DIM || decoded.height() > MAX_RETAINED_IMAGE_DIM {
+        Ok(decoded.thumbnail(MAX_RETAINED_IMAGE_DIM, MAX_RETAINED_IMAGE_DIM))
+    } else {
+        Ok(decoded)
+    }
 }
 
 fn strip_duplicate_leading_title(title: &str, text: String) -> String {
@@ -1026,11 +1242,12 @@ pub fn extract_article_text(html: &str, url: &str) -> anyhow::Result<ArticleText
     }
     let config = dom_smoothie::Config {
         text_mode: dom_smoothie::TextMode::Formatted,
+        max_elements_to_parse: MAX_READABILITY_ELEMENTS,
         ..Default::default()
     };
     if let Ok(mut readability) = dom_smoothie::Readability::new(html, Some(url), Some(config)) {
         if let Ok(article) = readability.parse() {
-            let title = sanitize_terminal_text(&article.title).trim().to_string();
+            let title = sanitize_single_line_text(&article.title);
             let (raw_text, images, links) = extract_images_and_marked_text(
                 &article.content,
                 &article.text_content,
@@ -1203,6 +1420,9 @@ fn fetch_article_payload_with_retry(
 }
 
 pub fn comment_permalink_url(feed: Feed, story_short_id: &str, comment_short_id: &str) -> String {
+    if !is_valid_short_id(comment_short_id) {
+        return String::new();
+    }
     match feed.source() {
         // Stories always carry a concrete feed; the mixed feed never reaches
         // permalink building because each merged story keeps its own source.
@@ -1210,6 +1430,9 @@ pub fn comment_permalink_url(feed: Feed, story_short_id: &str, comment_short_id:
             format!("https://news.ycombinator.com/item?id={comment_short_id}")
         }
         Some(Source::Lobsters) => {
+            if !is_valid_short_id(story_short_id) {
+                return String::new();
+            }
             format!("https://lobste.rs/s/{story_short_id}#c_{comment_short_id}")
         }
         Some(Source::Rss) => String::new(),
@@ -1231,14 +1454,160 @@ pub fn story_key(feed: Feed, short_id: &str) -> String {
     format!("{source}:{short_id}")
 }
 
+/// Validates and canonicalizes a web URL (`http` / `https` with a host),
+/// rejecting control characters, raw whitespace (which WHATWG `Url::parse`
+/// silently strips), and oversized strings before handing it to OS launchers,
+/// HTTP clients, or OSC 52 clipboard output.
+#[must_use]
+pub fn normalize_web_url(raw: &str) -> Option<String> {
+    if raw.is_empty() || raw.len() > MAX_WEB_URL_LEN {
+        return None;
+    }
+    if raw.chars().any(|ch| {
+        ch.is_control()
+            || ch.is_whitespace()
+            || ('\u{0080}'..='\u{009f}').contains(&ch)
+            || is_unsafe_format_char(ch)
+    }) {
+        return None;
+    }
+    let parsed = url::Url::parse(raw).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return None;
+    }
+    Some(parsed.into())
+}
+
 /// Whether a URL is safe to hand to the OS browser opener. Provider payloads
-/// are untrusted; restricting to HTTP(S) avoids opening local files or custom
-/// URI handlers.
+/// are untrusted; restricting to canonical HTTP(S) avoids opening local files
+/// or custom URI handlers.
 #[must_use]
 pub fn is_web_url(url: &str) -> bool {
-    url::Url::parse(url)
-        .map(|parsed| matches!(parsed.scheme(), "http" | "https"))
-        .unwrap_or(false)
+    normalize_web_url(url).is_some()
+}
+
+/// Returns true only for globally routable public IP addresses (rejecting
+/// loopback, RFC1918 private, link-local/metadata, CGNAT, multicast,
+/// unspecified, documentation, benchmarking, and reserved ranges).
+#[must_use]
+pub fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ipv4(mapped);
+            }
+            let seg0 = v6.segments()[0];
+            let seg1 = v6.segments()[1];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_site_local = (seg0 & 0xffc0) == 0xfec0;
+            let is_documentation = seg0 == 0x2001 && seg1 == 0x0db8;
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_unique_local
+                || is_link_local
+                || is_site_local
+                || is_documentation)
+        }
+    }
+}
+
+fn is_public_ipv4(v4: Ipv4Addr) -> bool {
+    let [a, b, _, _] = v4.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_benchmarking = a == 198 && (b == 18 || b == 19);
+    let is_this_network = a == 0;
+    let is_reserved = a >= 240;
+    !(v4.is_private()
+        || v4.is_loopback()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_documentation()
+        || v4.is_multicast()
+        || v4.is_unspecified()
+        || is_cgnat
+        || is_benchmarking
+        || is_this_network
+        || is_reserved)
+}
+
+fn is_forbidden_hostname(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".home.arpa")
+        || lower == "ip6-localhost"
+        || lower == "ip6-loopback"
+}
+
+/// Validates that a URL is a canonical HTTP(S) URL targeting a public host
+/// (rejecting loopback, RFC1918 private, link-local, metadata, and `.local`
+/// hosts to prevent SSRF).
+pub fn validate_public_web_url(raw: &str) -> anyhow::Result<String> {
+    let Some(canonical) = normalize_web_url(raw) else {
+        anyhow::bail!("refusing non-HTTP(S) or malformed URL");
+    };
+    let parsed = url::Url::parse(&canonical)?;
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            if !is_public_ip(IpAddr::V4(ip)) {
+                anyhow::bail!("refusing request to non-public IP address");
+            }
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            if !is_public_ip(IpAddr::V6(ip)) {
+                anyhow::bail!("refusing request to non-public IP address");
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            if is_forbidden_hostname(domain) {
+                anyhow::bail!("refusing request to local/internal host");
+            }
+            if let Ok(ip) = domain.parse::<Ipv6Addr>() {
+                if !is_public_ip(IpAddr::V6(ip)) {
+                    anyhow::bail!("refusing request to non-public IP address");
+                }
+            }
+        }
+        None => anyhow::bail!("URL has no host"),
+    }
+    Ok(canonical)
+}
+
+struct PublicOnlyResolver;
+
+impl reqwest::dns::Resolve for PublicOnlyResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let host = name.as_str().to_string();
+            if is_forbidden_hostname(&host) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing resolution of local/internal hostname",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let addrs: Vec<SocketAddr> = (host.as_str(), 0)
+                .to_socket_addrs()
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
+                .filter(|sa| is_public_ip(sa.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing connection to non-public IP address",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1504,7 +1873,7 @@ pub fn fetch_stories_batch(
                                             .url
                                             .clone()
                                             .unwrap_or_else(|| comments_url.clone());
-                                        stories.push(Story {
+                                        let mut story = Story {
                                             short_id,
                                             title: item
                                                 .title
@@ -1525,7 +1894,9 @@ pub fn fetch_stories_batch(
                                                 .map(html_to_plain_text)
                                                 .unwrap_or_default(),
                                             feed,
-                                        });
+                                        };
+                                        sanitize_story(&mut story);
+                                        stories.push(story);
                                     }
                                     Ok(_) => {}
                                     Err(e) => {
@@ -1663,7 +2034,7 @@ pub fn search_hn_algolia(query: &str) -> anyhow::Result<Vec<Story>> {
             .story_text
             .map(|t| html_to_plain_text(&t))
             .unwrap_or_default();
-        stories.push(Story {
+        let mut story = Story {
             short_id,
             title: hit
                 .title
@@ -1677,7 +2048,9 @@ pub fn search_hn_algolia(query: &str) -> anyhow::Result<Vec<Story>> {
             comments_url,
             description_plain,
             feed: Feed::HnTop,
-        });
+        };
+        sanitize_story(&mut story);
+        stories.push(story);
     }
     Ok(stories)
 }
@@ -1692,12 +2065,16 @@ fn fetch_rss_stories(page: u32) -> anyhow::Result<Vec<Story>> {
     thread::scope(|scope| {
         let handles: Vec<_> = sources
             .iter()
-            .filter(|src| is_web_url(&src.url))
-            .map(|src| {
+            .filter_map(|src| {
+                validate_public_web_url(&src.url)
+                    .ok()
+                    .map(|url| (src.name.clone(), url))
+            })
+            .map(|(name, url)| {
                 scope.spawn(move || -> anyhow::Result<Vec<Story>> {
                     let client = http_client()?;
                     let resp = client
-                        .get(&src.url)
+                        .get(&url)
                         .header(
                             reqwest::header::ACCEPT,
                             "application/rss+xml,application/atom+xml,application/xml,text/xml,*/*;q=0.5",
@@ -1712,7 +2089,7 @@ fn fetch_rss_stories(page: u32) -> anyhow::Result<Vec<Story>> {
                         "RSS feed is too large to fetch",
                     )?;
                     let xml = decode_article_bytes(&bytes);
-                    Ok(parse_rss_or_atom_xml(&xml, &src.name, &src.url))
+                    Ok(parse_rss_or_atom_xml(&xml, &name, &url))
                 })
             })
             .collect();
@@ -1783,30 +2160,35 @@ fn normalize_rss_xml(xml: &str) -> String {
         };
         out.push_str(&cursor[..lt]);
         let tag_start = &cursor[lt..];
-        let is_link_open = tag_start.len() >= 5
-            && tag_start[1..5].eq_ignore_ascii_case("link")
-            && matches!(
-                tag_start.as_bytes().get(5),
-                Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')
-            );
+        let tag_bytes = tag_start.as_bytes();
+        let is_link_open = tag_bytes
+            .get(1..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"link"))
+            && matches!(tag_bytes.get(5), Some(b'>' | b' ' | b'\t' | b'\r' | b'\n'));
         if is_link_open {
-            if let Some(gt) = tag_start.find('>') {
-                let open_tag = &tag_start[..=gt];
-                let self_closing = open_tag.trim_end_matches('>').trim_end().ends_with('/');
-                if !self_closing {
-                    let after_open = &tag_start[gt + 1..];
-                    if let Some(next_lt) = after_open.find('<') {
-                        let body = &after_open[..next_lt];
-                        let close_candidate = &after_open[next_lt..];
-                        let is_link_close = close_candidate.len() >= 7
-                            && close_candidate[..7].eq_ignore_ascii_case("</link>");
-                        if is_link_close && !body.trim().is_empty() {
-                            out.push_str("<pincer-link>");
-                            out.push_str(body);
-                            out.push_str("</pincer-link>");
-                            cursor = &close_candidate[7..];
-                            continue;
-                        }
+            let Some(gt) = tag_start.find('>') else {
+                // No closing '>' left in the document; append remainder in O(1)
+                // to avoid O(N^2) rescanning on malformed input.
+                out.push_str(tag_start);
+                break;
+            };
+            let open_tag = &tag_start[..=gt];
+            let self_closing = open_tag.trim_end_matches('>').trim_end().ends_with('/');
+            if !self_closing {
+                let after_open = &tag_start[gt + 1..];
+                if let Some(next_lt) = after_open.find('<') {
+                    let body = &after_open[..next_lt];
+                    let close_candidate = &after_open[next_lt..];
+                    let is_link_close = close_candidate
+                        .as_bytes()
+                        .get(..7)
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b"</link>"));
+                    if is_link_close && !body.trim().is_empty() {
+                        out.push_str("<pincer-link>");
+                        out.push_str(body);
+                        out.push_str("</pincer-link>");
+                        cursor = &close_candidate[7..];
+                        continue;
                     }
                 }
             }
@@ -1823,24 +2205,21 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
     let normalized = normalize_rss_xml(xml);
     let doc = dom_smoothie::dom_query::Document::from(normalized.as_str());
     let mut stories = Vec::new();
-    let tag = if feed_name.trim().is_empty() {
+    let clean_name = sanitize_single_line_text(feed_name);
+    let tag = if clean_name.is_empty() {
         "rss".to_string()
     } else {
-        feed_name.trim().to_string()
+        clean_name
     };
 
     for (idx, item) in doc.select("item").iter().take(30).enumerate() {
-        let title = sanitize_terminal_text(&item.select("title").text())
-            .trim()
-            .to_string();
+        let title = sanitize_single_line_text(&item.select("title").text());
         if title.is_empty() {
             continue;
         }
         let link = extract_rss_link(&item, base_url);
         let desc = html_to_plain_text(&item.select("description").text());
-        let author = sanitize_terminal_text(&item.select("author").text())
-            .trim()
-            .to_string();
+        let author = sanitize_single_line_text(&item.select("author").text());
         let short_id = rss_story_id(&tag, &link, idx);
         stories.push(Story {
             short_id,
@@ -1865,9 +2244,7 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
     }
 
     for (idx, entry) in doc.select("entry").iter().take(30).enumerate() {
-        let title = sanitize_terminal_text(&entry.select("title").text())
-            .trim()
-            .to_string();
+        let title = sanitize_single_line_text(&entry.select("title").text());
         if title.is_empty() {
             continue;
         }
@@ -1898,9 +2275,7 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
             }
         };
         let desc = html_to_plain_text(&summary_raw);
-        let author = sanitize_terminal_text(&entry.select("author name").text())
-            .trim()
-            .to_string();
+        let author = sanitize_single_line_text(&entry.select("author name").text());
         let short_id = rss_story_id(&tag, &link, idx);
         stories.push(Story {
             short_id,
@@ -1975,7 +2350,7 @@ fn get_json_with_retry<T: DeserializeOwned>(url: &str) -> anyhow::Result<T> {
             .send()
         {
             Ok(resp) => {
-                if resp.status().is_client_error() && resp.status().as_u16() != 429 {
+                if resp.status().is_client_error() {
                     return Err(resp.error_for_status().unwrap_err().into());
                 }
                 match resp.error_for_status() {
@@ -2006,21 +2381,43 @@ fn get_json_with_retry<T: DeserializeOwned>(url: &str) -> anyhow::Result<T> {
 
 fn http_client() -> anyhow::Result<reqwest::blocking::Client> {
     {
-        let guard = HTTP_CLIENT.lock().expect("HTTP_CLIENT lock poisoned");
+        let guard = HTTP_CLIENT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(ref client) = *guard {
             return Ok(client.clone());
         }
     }
 
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects");
+        }
+        let target = attempt.url();
+        if let Some(prev) = attempt.previous().last() {
+            if prev.scheme() == "https" && target.scheme() == "http" {
+                return attempt.error("refusing HTTPS-to-HTTP redirect downgrade");
+            }
+        }
+        if let Err(err) = validate_public_web_url(target.as_str()) {
+            return attempt.error(err);
+        }
+        attempt.follow()
+    });
+
     let client = reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
+        .referer(false)
+        .redirect(redirect_policy)
+        .dns_resolver(Arc::new(PublicOnlyResolver))
         .connect_timeout(Duration::from_millis(runtime_config().connect_timeout_ms))
         .timeout(Duration::from_millis(runtime_config().request_timeout_ms))
         .build()?;
 
-    if let Ok(mut guard) = HTTP_CLIENT.lock() {
-        *guard = Some(client.clone());
-    }
+    let mut guard = HTTP_CLIENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(client.clone());
     Ok(client)
 }
 
@@ -2029,15 +2426,22 @@ fn fetch_lobsters_stories(feed: Feed, page: u32) -> anyhow::Result<Vec<Story>> {
     let mut stories = get_json_with_retry::<Vec<Story>>(&url)?;
     // Lobsters payloads do not carry the feed; tag every story with the feed
     // it was requested from so bookmarks/mixed feeds keep a concrete source.
+    stories.retain(|s| is_valid_short_id(&s.short_id));
     for story in &mut stories {
         story.feed = feed;
+        sanitize_story(story);
     }
     Ok(stories)
 }
 
 fn fetch_lobsters_story_detail(short_id: &str) -> anyhow::Result<StoryDetail> {
+    if !is_valid_short_id(short_id) {
+        anyhow::bail!("invalid Lobsters story id");
+    }
     let url = format!("https://lobste.rs/s/{short_id}.json");
-    get_json_with_retry::<StoryDetail>(&url)
+    let mut detail = get_json_with_retry::<StoryDetail>(&url)?;
+    sanitize_story_detail(&mut detail);
+    Ok(detail)
 }
 
 fn stories_feed_url(feed: Feed, page: u32) -> String {
@@ -2105,7 +2509,7 @@ fn fetch_hn_stories(feed: Feed, page: u32) -> anyhow::Result<Vec<Story>> {
                 let short_id = item.id.to_string();
                 let comments_url = format!("https://news.ycombinator.com/item?id={short_id}");
                 let url = item.url.clone().unwrap_or_else(|| comments_url.clone());
-                stories.push(Story {
+                let mut story = Story {
                     short_id,
                     title: item.title.unwrap_or_else(|| String::from("[no title]")),
                     url,
@@ -2121,7 +2525,9 @@ fn fetch_hn_stories(feed: Feed, page: u32) -> anyhow::Result<Vec<Story>> {
                         .map(html_to_plain_text)
                         .unwrap_or_default(),
                     feed,
-                });
+                };
+                sanitize_story(&mut story);
+                stories.push(story);
             }
             Ok(_) => {} // not a story or deleted
             Err(e) => {
@@ -2186,11 +2592,13 @@ fn fetch_hn_story_detail_preview(
             }
         }
     }
-    Ok(StoryDetail {
+    let mut detail = StoryDetail {
         title,
         url,
         comments,
-    })
+    };
+    sanitize_story_detail(&mut detail);
+    Ok(detail)
 }
 
 fn fetch_hn_story_detail(short_id: &str) -> anyhow::Result<StoryDetail> {
@@ -2201,17 +2609,21 @@ fn fetch_hn_story_detail(short_id: &str) -> anyhow::Result<StoryDetail> {
 
     let comments_url = format!("https://news.ycombinator.com/item?id={short_id}");
     let mut comments = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(story_id);
     if let Some(kids) = story_item.kids {
-        collect_hn_comments(&kids, 0, &mut comments)?;
+        collect_hn_comments(&kids, 0, &mut comments, &mut visited)?;
     }
 
-    Ok(StoryDetail {
+    let mut detail = StoryDetail {
         title: story_item
             .title
             .unwrap_or_else(|| String::from("[no title]")),
         url: story_item.url.unwrap_or(comments_url),
         comments,
-    })
+    };
+    sanitize_story_detail(&mut detail);
+    Ok(detail)
 }
 
 fn fetch_hn_story_detail_progressive<F>(
@@ -2229,11 +2641,11 @@ where
     };
 
     let comments_url = format!("https://news.ycombinator.com/item?id={short_id}");
-    let title = story_item
-        .title
-        .unwrap_or_else(|| String::from("[no title]"));
-    let url = story_item.url.unwrap_or(comments_url);
+    let title = sanitize_single_line_text(story_item.title.as_deref().unwrap_or("[no title]"));
+    let url = sanitize_single_line_text(story_item.url.as_deref().unwrap_or(comments_url.as_str()));
     let mut comments = Vec::new();
+    let mut visited = HashSet::new();
+    visited.insert(story_id);
     let mut emit_state = HnProgressiveEmitState {
         story_title: title.clone(),
         story_url: url.clone(),
@@ -2241,7 +2653,14 @@ where
         emit_step: next_chunk_size.max(1),
     };
     if let Some(kids) = story_item.kids.as_deref() {
-        collect_hn_comments_progressive(kids, 0, &mut comments, &mut emit_state, on_partial)?;
+        collect_hn_comments_progressive(
+            kids,
+            0,
+            &mut comments,
+            &mut visited,
+            &mut emit_state,
+            on_partial,
+        )?;
     }
 
     Ok(StoryDetail {
@@ -2251,8 +2670,24 @@ where
     })
 }
 
-fn collect_hn_comments(kids: &[u64], depth: usize, out: &mut Vec<Comment>) -> anyhow::Result<()> {
-    for chunk in kids.chunks(runtime_config().hn_comments_fetch_concurrency.max(1)) {
+fn collect_hn_comments(
+    kids: &[u64],
+    depth: usize,
+    out: &mut Vec<Comment>,
+    visited: &mut HashSet<u64>,
+) -> anyhow::Result<()> {
+    if depth >= MAX_HN_COMMENT_DEPTH || out.len() >= MAX_HN_COMMENTS {
+        return Ok(());
+    }
+    let pending: Vec<u64> = kids
+        .iter()
+        .copied()
+        .filter(|id| visited.insert(*id))
+        .collect();
+    for chunk in pending.chunks(runtime_config().hn_comments_fetch_concurrency.max(1)) {
+        if out.len() >= MAX_HN_COMMENTS {
+            break;
+        }
         let mut fetched = Vec::with_capacity(chunk.len());
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunk.len());
@@ -2269,6 +2704,9 @@ fn collect_hn_comments(kids: &[u64], depth: usize, out: &mut Vec<Comment>) -> an
         });
 
         for item_result in fetched {
+            if out.len() >= MAX_HN_COMMENTS {
+                break;
+            }
             let item = match item_result {
                 Ok(Some(item)) => item,
                 Ok(None) => continue,
@@ -2292,12 +2730,14 @@ fn collect_hn_comments(kids: &[u64], depth: usize, out: &mut Vec<Comment>) -> an
                 },
                 score: 0,
                 depth,
-                commenting_user: item.by.unwrap_or_else(|| String::from("[deleted]")),
+                commenting_user: sanitize_single_line_text(
+                    item.by.as_deref().unwrap_or("[deleted]"),
+                ),
                 is_deleted,
             });
 
             if let Some(child_kids) = item.kids {
-                collect_hn_comments(&child_kids, depth + 1, out)?;
+                collect_hn_comments(&child_kids, depth + 1, out, visited)?;
             }
         }
     }
@@ -2308,13 +2748,25 @@ fn collect_hn_comments_progressive<F>(
     kids: &[u64],
     depth: usize,
     out: &mut Vec<Comment>,
+    visited: &mut HashSet<u64>,
     emit_state: &mut HnProgressiveEmitState,
     on_partial: &mut F,
 ) -> anyhow::Result<()>
 where
     F: FnMut(StoryDetail),
 {
-    for chunk in kids.chunks(runtime_config().hn_comments_fetch_concurrency.max(1)) {
+    if depth >= MAX_HN_COMMENT_DEPTH || out.len() >= MAX_HN_COMMENTS {
+        return Ok(());
+    }
+    let pending: Vec<u64> = kids
+        .iter()
+        .copied()
+        .filter(|id| visited.insert(*id))
+        .collect();
+    for chunk in pending.chunks(runtime_config().hn_comments_fetch_concurrency.max(1)) {
+        if out.len() >= MAX_HN_COMMENTS {
+            break;
+        }
         let mut fetched = Vec::with_capacity(chunk.len());
         thread::scope(|scope| {
             let mut handles = Vec::with_capacity(chunk.len());
@@ -2331,6 +2783,9 @@ where
         });
 
         for item_result in fetched {
+            if out.len() >= MAX_HN_COMMENTS {
+                break;
+            }
             let item = match item_result {
                 Ok(Some(item)) => item,
                 Ok(None) => continue,
@@ -2354,7 +2809,9 @@ where
                 },
                 score: 0,
                 depth,
-                commenting_user: item.by.unwrap_or_else(|| String::from("[deleted]")),
+                commenting_user: sanitize_single_line_text(
+                    item.by.as_deref().unwrap_or("[deleted]"),
+                ),
                 is_deleted,
             });
 
@@ -2374,6 +2831,7 @@ where
                     &child_kids,
                     depth + 1,
                     out,
+                    visited,
                     emit_state,
                     on_partial,
                 )?;
@@ -2510,11 +2968,12 @@ fn html_to_plain_text(input: &str) -> String {
             _ => {}
         }
     }
-    // Trim trailing whitespace
-    while out.ends_with(' ') || out.ends_with('\n') {
-        out.pop();
+    // Trim trailing whitespace and strip any terminal control / Bidi spoofing characters
+    let mut cleaned = sanitize_terminal_text(&out);
+    while cleaned.ends_with(' ') || cleaned.ends_with('\n') {
+        cleaned.pop();
     }
-    out
+    cleaned
 }
 
 #[cfg(test)]
@@ -2948,5 +3407,123 @@ mod tests {
         assert_eq!(comment.short_id, "c1");
         assert!(comment.comment_plain.is_empty());
         assert!(!comment.is_deleted);
+    }
+
+    #[test]
+    fn short_id_validation_and_permalink_safety() {
+        assert!(super::is_valid_short_id("abc123_XYZ-9"));
+        assert!(!super::is_valid_short_id(""));
+        assert!(!super::is_valid_short_id("../etc"));
+        assert!(!super::is_valid_short_id("a/b"));
+        assert!(!super::is_valid_short_id("a\\b"));
+        assert!(!super::is_valid_short_id("id?x=1"));
+        assert!(!super::is_valid_short_id("id#frag"));
+        assert!(!super::is_valid_short_id(&"a".repeat(65)));
+
+        assert!(comment_permalink_url(Feed::Hottest, "a/../b", "c1").is_empty());
+        assert!(comment_permalink_url(Feed::Hottest, "s1", "c1#evil").is_empty());
+        assert!(comment_permalink_url(Feed::HnTop, "s1", "123&x=1").is_empty());
+    }
+
+    #[test]
+    fn ssrf_and_url_normalization_block_private_and_malformed_urls() {
+        assert!(super::normalize_web_url(" https://example.com").is_none());
+        assert!(super::normalize_web_url("https://example.com\n").is_none());
+        assert!(super::normalize_web_url("https://ex\tample.com").is_none());
+        assert!(super::normalize_web_url("javascript:alert(1)").is_none());
+        assert!(super::normalize_web_url("file:///etc/passwd").is_none());
+        assert_eq!(
+            super::normalize_web_url("https://example.com/a").as_deref(),
+            Some("https://example.com/a")
+        );
+
+        for blocked in [
+            "http://127.0.0.1/admin",
+            "http://localhost:8080/",
+            "http://sub.localhost/",
+            "http://printer.local/",
+            "http://10.0.0.1/",
+            "http://172.16.0.1/",
+            "http://192.168.1.1/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[fe80::1]/",
+            "http://[fc00::1]/",
+            "http://metadata.google.internal/",
+        ] {
+            assert!(
+                super::validate_public_web_url(blocked).is_err(),
+                "must reject non-public URL: {blocked}"
+            );
+        }
+        assert!(super::validate_public_web_url("https://example.com/post").is_ok());
+        assert!(super::validate_public_web_url("https://1.1.1.1/").is_ok());
+    }
+
+    #[test]
+    fn rss_normalizer_handles_multibyte_utf8_and_unclosed_links_without_panic() {
+        let utf8_rss = "<rss><channel><item><title>Hello <é🚀> world</title><link>https://example.com/ok</link><description>Text <🦀</description></item></channel></rss>";
+        let stories = super::parse_rss_or_atom_xml(utf8_rss, "utf8", "https://example.com/rss");
+        assert_eq!(stories.len(), 1);
+        assert_eq!(stories[0].url, "https://example.com/ok");
+
+        // Many unclosed `<link ` fragments must finish in linear time without panicking.
+        let unclosed = format!("<rss><channel>{}</channel></rss>", "<link ".repeat(2000));
+        let _ = super::parse_rss_or_atom_xml(&unclosed, "unclosed", "https://example.com/rss");
+    }
+
+    #[test]
+    fn terminal_sanitization_strips_ansi_sequences_and_bidi_overrides() {
+        let hostile = "\x1b[31mred\x1b[0m \x1b]0;title\x07safe \u{202E}spoof\u{200B}text";
+        assert_eq!(super::sanitize_terminal_text(hostile), "red safe spooftext");
+        assert_eq!(
+            super::sanitize_single_line_text("line1\nline2\t\x1b[1mbold\x1b[0m"),
+            "line1 line2 bold"
+        );
+    }
+
+    #[test]
+    fn article_extraction_neutralizes_spoofed_image_markers() {
+        let html = r#"<html><body><article>
+            <p>Opening paragraph with plenty of readable content so readability keeps this section.</p>
+            <p>[[PINCER_IMG:0]]</p>
+            <img src="https://example.com/real.png" alt="Real" width="400" height="300">
+            <p>Closing paragraph explaining the diagram above in sufficient detail.</p>
+        </article></body></html>"#;
+        let art = extract_article_text(html, "https://example.com/post").unwrap();
+        let marker_count = art
+            .text
+            .lines()
+            .filter(|l| super::parse_article_image_marker(l) == Some(0))
+            .count();
+        assert_eq!(
+            marker_count, 1,
+            "spoofed text marker must be neutralized while real img marker remains"
+        );
+    }
+
+    #[test]
+    fn bounded_image_decoder_rejects_oversized_dimensions_before_alloc() {
+        // Minimal PNG signature + IHDR chunk declaring 5000x5000 RGBA (exceeds 4096 cap).
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&5000u32.to_be_bytes());
+        png.extend_from_slice(&5000u32.to_be_bytes());
+        png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        png.extend_from_slice(&0x5d98_87cbu32.to_be_bytes());
+        // Empty IDAT chunk header so PNG info parsing finishes reading headers.
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend_from_slice(b"IDAT");
+        png.extend_from_slice(&0x35af_061eu32.to_be_bytes());
+        let err = super::decode_bounded_image(&png).unwrap_err();
+        assert!(
+            err.to_string().contains("dimensions too large"),
+            "expected pre-decode dimension rejection, got: {err}"
+        );
     }
 }

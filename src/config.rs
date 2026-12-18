@@ -1,9 +1,11 @@
 use crate::keymap::KeymapPreset;
+use crate::state::read_bounded_file;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::fs;
 use std::path::PathBuf;
 use std::str::FromStr;
+
+const MAX_CONFIG_FILE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct PersistedConfig {
@@ -173,7 +175,7 @@ pub fn load_config() -> anyhow::Result<Option<PersistedConfig>> {
     if !path.exists() {
         return Ok(None);
     }
-    let content = fs::read_to_string(&path)
+    let content = read_bounded_file(&path, MAX_CONFIG_FILE_BYTES)
         .with_context(|| format!("reading config from {}", path.display()))?;
     let state = serde_json::from_str::<PersistedConfig>(&content)
         .with_context(|| format!("parsing config from {}", path.display()))?;

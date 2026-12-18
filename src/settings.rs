@@ -25,6 +25,14 @@ pub struct RuntimeSettings {
 }
 
 const DEFAULT_PREFETCH_MAX_PAGES: u32 = 20;
+const MAX_PREFETCH_PAGES: u32 = 20;
+const MAX_HN_COMMENTS_CONCURRENCY: usize = 24;
+const MAX_RETRY_ATTEMPTS: usize = 5;
+const MIN_CONNECT_TIMEOUT_MS: u64 = 100;
+const MAX_CONNECT_TIMEOUT_MS: u64 = 30_000;
+const MIN_REQUEST_TIMEOUT_MS: u64 = 500;
+const MAX_REQUEST_TIMEOUT_MS: u64 = 60_000;
+const MAX_RETRY_BACKOFF_MS: u64 = 5_000;
 const DEFAULT_HN_PROGRESSIVE_INITIAL_COMMENTS: usize = 10;
 const DEFAULT_HN_PROGRESSIVE_STEP_COMMENTS: usize = 20;
 
@@ -93,16 +101,16 @@ pub fn resolve(
         }
         if let Some(perf) = cfg.performance.as_ref() {
             if let Some(value) = perf.prefetch_max_pages {
-                prefetch_max_pages = value.max(1);
+                prefetch_max_pages = value.clamp(1, MAX_PREFETCH_PAGES);
             }
             if let Some(value) = perf.hn_progressive_initial_comments {
-                hn_progressive_initial_comments = value.max(1);
+                hn_progressive_initial_comments = value.clamp(1, 200);
             }
             if let Some(value) = perf.hn_progressive_step_comments {
-                hn_progressive_step_comments = value.max(1);
+                hn_progressive_step_comments = value.clamp(1, 200);
             }
             if let Some(value) = perf.hn_comments_fetch_concurrency {
-                hn_comments_fetch_concurrency = value.max(1);
+                hn_comments_fetch_concurrency = value.clamp(1, MAX_HN_COMMENTS_CONCURRENCY);
             }
         }
         if let Some(feeds) = cfg.feeds.as_ref() {
@@ -110,24 +118,24 @@ pub fn resolve(
                 .iter()
                 .filter(|f| !f.url.trim().is_empty())
                 .map(|f| api::RssFeedSource {
-                    name: f.name.clone(),
-                    url: f.url.clone(),
+                    name: api::sanitize_single_line_text(&f.name),
+                    url: f.url.trim().to_string(),
                 })
                 .collect();
             api::set_custom_rss_feeds(mapped);
         }
         if let Some(network) = cfg.network.as_ref() {
             if let Some(value) = network.connect_timeout_ms {
-                connect_timeout_ms = value.max(1);
+                connect_timeout_ms = value.clamp(MIN_CONNECT_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS);
             }
             if let Some(value) = network.request_timeout_ms {
-                request_timeout_ms = value.max(1);
+                request_timeout_ms = value.clamp(MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS);
             }
             if let Some(value) = network.retry_attempts {
-                retry_attempts = value.max(1);
+                retry_attempts = value.clamp(1, MAX_RETRY_ATTEMPTS);
             }
             if let Some(value) = network.retry_backoff_ms {
-                retry_backoff_ms = value;
+                retry_backoff_ms = value.min(MAX_RETRY_BACKOFF_MS);
             }
         }
     }
@@ -175,28 +183,28 @@ pub fn resolve(
         split_pane = value;
     }
     if let Some(value) = parse_env_u32("PINCER_PREFETCH_MAX_PAGES", app) {
-        prefetch_max_pages = value.max(1);
+        prefetch_max_pages = value.clamp(1, MAX_PREFETCH_PAGES);
     }
     if let Some(value) = parse_env_usize("PINCER_HN_PROGRESSIVE_INITIAL_COMMENTS", app) {
-        hn_progressive_initial_comments = value.max(1);
+        hn_progressive_initial_comments = value.clamp(1, 200);
     }
     if let Some(value) = parse_env_usize("PINCER_HN_PROGRESSIVE_STEP_COMMENTS", app) {
-        hn_progressive_step_comments = value.max(1);
+        hn_progressive_step_comments = value.clamp(1, 200);
     }
     if let Some(value) = parse_env_usize("PINCER_HN_COMMENTS_FETCH_CONCURRENCY", app) {
-        hn_comments_fetch_concurrency = value.max(1);
+        hn_comments_fetch_concurrency = value.clamp(1, MAX_HN_COMMENTS_CONCURRENCY);
     }
     if let Some(value) = parse_env_u64("PINCER_HTTP_CONNECT_TIMEOUT_MS", app) {
-        connect_timeout_ms = value.max(1);
+        connect_timeout_ms = value.clamp(MIN_CONNECT_TIMEOUT_MS, MAX_CONNECT_TIMEOUT_MS);
     }
     if let Some(value) = parse_env_u64("PINCER_HTTP_REQUEST_TIMEOUT_MS", app) {
-        request_timeout_ms = value.max(1);
+        request_timeout_ms = value.clamp(MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS);
     }
     if let Some(value) = parse_env_usize("PINCER_HTTP_RETRY_ATTEMPTS", app) {
-        retry_attempts = value.max(1);
+        retry_attempts = value.clamp(1, MAX_RETRY_ATTEMPTS);
     }
     if let Some(value) = parse_env_u64("PINCER_HTTP_RETRY_BACKOFF_MS", app) {
-        retry_backoff_ms = value;
+        retry_backoff_ms = value.min(MAX_RETRY_BACKOFF_MS);
     }
 
     let keymap = Keymap::new(preset);

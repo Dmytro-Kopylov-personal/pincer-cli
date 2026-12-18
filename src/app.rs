@@ -16,6 +16,9 @@ const COMMENTS_CACHE_CAPACITY: usize = 24;
 const STORIES_CACHE_CAPACITY: usize = 50;
 const ARTICLE_CACHE_CAPACITY: usize = 8;
 const IMAGE_CACHE_CAPACITY: usize = 32;
+const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+const MAX_INFINITE_STORIES: usize = 1_500;
+const MAX_BOOKMARKS: usize = 500;
 pub const INLINE_IMAGE_MAX_ROWS: u16 = 14;
 pub const INLINE_IMAGE_MAX_COLS: u16 = 68;
 const INFINITE_SCROLL_LOOKAHEAD: usize = 15;
@@ -245,6 +248,7 @@ pub struct App {
     pub picker: Picker,
     image_cache: HashMap<String, DynamicImage>,
     image_cache_order: VecDeque<String>,
+    image_cache_bytes: usize,
     /// Top line of the visible article window.
     pub article_scroll: usize,
     /// Number of text rows visible in the article viewport (set by the UI
@@ -353,6 +357,7 @@ impl App {
             picker: Picker::halfblocks(),
             image_cache: HashMap::new(),
             image_cache_order: VecDeque::new(),
+            image_cache_bytes: 0,
             article_scroll: 0,
             article_viewport: 1,
             article_active_search: None,
@@ -736,7 +741,8 @@ impl App {
         self.recent_story_keys.truncate(10);
     }
 
-    pub fn load_bookmarks(&mut self, bookmarks: Vec<Story>) {
+    pub fn load_bookmarks(&mut self, mut bookmarks: Vec<Story>) {
+        bookmarks.truncate(MAX_BOOKMARKS);
         self.bookmarks = bookmarks;
     }
 
@@ -990,14 +996,30 @@ impl App {
     }
 
     pub fn cache_image(&mut self, url: String, image: DynamicImage) {
-        if self.image_cache.contains_key(&url) {
+        let img_bytes = image_approx_bytes(&image);
+        if let Some(prev) = self.image_cache.remove(&url) {
+            self.image_cache_bytes = self
+                .image_cache_bytes
+                .saturating_sub(image_approx_bytes(&prev));
             self.image_cache_order.retain(|existing| existing != &url);
+        }
+        if img_bytes > IMAGE_CACHE_MAX_BYTES {
+            return;
         }
         self.image_cache.insert(url.clone(), image);
         self.image_cache_order.push_back(url);
-        while self.image_cache_order.len() > IMAGE_CACHE_CAPACITY {
+        self.image_cache_bytes = self.image_cache_bytes.saturating_add(img_bytes);
+        while self.image_cache_order.len() > IMAGE_CACHE_CAPACITY
+            || self.image_cache_bytes > IMAGE_CACHE_MAX_BYTES
+        {
             if let Some(evicted) = self.image_cache_order.pop_front() {
-                self.image_cache.remove(&evicted);
+                if let Some(old) = self.image_cache.remove(&evicted) {
+                    self.image_cache_bytes = self
+                        .image_cache_bytes
+                        .saturating_sub(image_approx_bytes(&old));
+                }
+            } else {
+                break;
             }
         }
     }
@@ -1258,12 +1280,7 @@ impl App {
                 }
                 continue;
             }
-            let cleaned: String = paragraph
-                .chars()
-                .filter(|&ch| {
-                    ch == '\t' || (!ch.is_control() && !('\u{0080}'..='\u{009f}').contains(&ch))
-                })
-                .collect();
+            let cleaned = crate::api::sanitize_terminal_text(paragraph);
             let normalized = cleaned.replace('\t', "    ");
             let trimmed = normalized.trim_end();
             if trimmed.is_empty() {
@@ -1693,8 +1710,11 @@ impl App {
             && self.page < prefetch_max_pages
     }
 
-    pub fn append_stories(&mut self, mut stories: Vec<Story>) {
-        self.stories.append(&mut stories);
+    pub fn append_stories(&mut self, stories: Vec<Story>) {
+        let remaining = MAX_INFINITE_STORIES.saturating_sub(self.stories.len());
+        if remaining > 0 {
+            self.stories.extend(stories.into_iter().take(remaining));
+        }
         self.status = format!("Loaded {} stories", self.stories.len());
         self.stories_version = self.stories_version.wrapping_add(1);
         self.needs_redraw = true;
@@ -1737,7 +1757,6 @@ impl App {
         }
         self.feed = next;
         self.background_refreshing = false;
-        self.prefetch_started_feeds.remove(&next);
         self.pending_stories_request_id = self.pending_stories_request_id.wrapping_add(1);
         self.stories_loading = false;
         self.stories_version = self.stories_version.wrapping_add(1);
@@ -2506,6 +2525,12 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+fn image_approx_bytes(image: &DynamicImage) -> usize {
+    (image.width() as usize)
+        .saturating_mul(image.height() as usize)
+        .saturating_mul(4)
+}
+
 fn same_story(a: &Story, b: &Story) -> bool {
     a.feed.source() == b.feed.source() && a.short_id == b.short_id
 }
@@ -2520,12 +2545,7 @@ pub fn wrap_plain_text(text: &str, width: usize) -> Vec<String> {
         .word_splitter(textwrap::WordSplitter::NoHyphenation);
     let mut lines = Vec::new();
     for paragraph in text.replace('\r', "").lines() {
-        let cleaned: String = paragraph
-            .chars()
-            .filter(|&ch| {
-                ch == '\t' || (!ch.is_control() && !('\u{0080}'..='\u{009f}').contains(&ch))
-            })
-            .collect();
+        let cleaned = crate::api::sanitize_terminal_text(paragraph);
         let normalized = cleaned.replace('\t', "    ");
         let trimmed = normalized.trim_end();
         if trimmed.is_empty() {
@@ -2553,7 +2573,7 @@ fn wrap_comment_text(
     let base_body = if is_deleted {
         "[deleted]".to_string()
     } else {
-        body.trim().to_string()
+        crate::api::sanitize_terminal_text(body.trim())
     };
     let clean = base_body.replace('\r', "");
     let wrap_options = textwrap::Options::new(wrap_width)
@@ -3141,6 +3161,19 @@ mod tests {
         app.feed = Feed::Rss;
         assert!(!app.needs_more_stories());
         assert!(!app.should_preload_next_page(20));
+    }
+
+    #[test]
+    fn wrap_comment_strips_ansi_and_bidi_and_infinite_stories_are_capped() {
+        let lines = super::wrap_comment_text("\x1b[31mred\x1b[0m \u{202E}spoof", false, "  ", 40);
+        assert_eq!(lines, vec!["  red spoof".to_string()]);
+
+        let mut app = App::new();
+        let batch: Vec<Story> = (0..1_600)
+            .map(|i| story(&format!("s{i}"), Feed::Hottest, "title"))
+            .collect();
+        app.append_stories(batch);
+        assert_eq!(app.stories.len(), super::MAX_INFINITE_STORIES);
     }
 
     fn detail_named(title: &str) -> StoryDetail {

@@ -2,9 +2,14 @@ use crate::api::{Feed, Story};
 use crate::config::ListDensity;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
-use std::fs;
-use std::io::Write;
+use std::fs::{self, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_STATE_FILE_BYTES: usize = 4 * 1024 * 1024;
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PersistedState {
@@ -42,7 +47,7 @@ pub fn load_state() -> anyhow::Result<Option<PersistedState>> {
     if !path.exists() {
         return Ok(None);
     }
-    let content = fs::read_to_string(&path)
+    let content = read_bounded_file(&path, MAX_STATE_FILE_BYTES)
         .with_context(|| format!("reading persisted state from {}", path.display()))?;
     let state = serde_json::from_str::<PersistedState>(&content)
         .with_context(|| format!("parsing persisted state from {}", path.display()))?;
@@ -55,29 +60,119 @@ pub fn save_state(state: &PersistedState) -> anyhow::Result<()> {
     write_atomic(&path, &json)
 }
 
-/// Writes via a sibling temp file and rename so a crash cannot leave a
-/// truncated state file behind. The rename is atomic on the same filesystem.
-fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating state directory {}", parent.display()))?;
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> anyhow::Result<String> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("refusing to read symlink {}", path.display());
     }
-    let temp = path.with_extension(format!("tmp.{}", std::process::id()));
+    if meta.len() > max_bytes as u64 {
+        anyhow::bail!(
+            "file {} exceeds size limit ({max_bytes} bytes)",
+            path.display()
+        );
+    }
+    let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1) as u64)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    if bytes.len() > max_bytes {
+        anyhow::bail!(
+            "file {} exceeds size limit ({max_bytes} bytes)",
+            path.display()
+        );
+    }
+    String::from_utf8(bytes).with_context(|| format!("decoding UTF-8 from {}", path.display()))
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(ref path) = self.path {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to use symlinked directory {}", dir.display());
+        }
+    }
+    #[cfg(unix)]
     {
-        let mut file = fs::File::create(&temp)
-            .with_context(|| format!("creating temporary state file {}", temp.display()))?;
-        file.write_all(contents.as_bytes())
-            .with_context(|| format!("writing temporary state file {}", temp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("syncing temporary state file {}", temp.display()))?;
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        if !dir.exists() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)
+                .with_context(|| format!("creating private directory {}", dir.display()))?;
+        }
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
-    fs::rename(&temp, path).with_context(|| {
-        format!(
-            "replacing state file {} with {}",
-            path.display(),
-            temp.display()
-        )
-    })?;
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir).with_context(|| format!("creating directory {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes via a unique sibling temp file (`O_EXCL`, mode `0600` on Unix) and
+/// atomic rename so a crash cannot leave a truncated file behind and symlink
+/// clobbering is prevented.
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to overwrite symlink {}", path.display());
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("state");
+    let temp = path.with_file_name(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
+    let mut guard = TempFileGuard::new(temp.clone());
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts
+            .open(&temp)
+            .with_context(|| format!("creating temporary file {}", temp.display()))?;
+        file.write_all(contents.as_bytes())
+            .with_context(|| format!("writing temporary file {}", temp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing temporary file {}", temp.display()))?;
+    }
+    fs::rename(&temp, path)
+        .with_context(|| format!("replacing file {} with {}", path.display(), temp.display()))?;
+    guard.disarm();
     // Best-effort directory sync so the rename itself is durable.
     if let Some(parent) = path.parent() {
         if let Ok(dir) = fs::File::open(parent) {
@@ -179,6 +274,20 @@ mod tests {
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(files, vec!["state.json".to_string()]);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "state file should have 0600 permissions");
+
+            let link = dir.join("link.json");
+            symlink(&path, &link).unwrap();
+            assert!(write_atomic(&link, "{}").is_err());
+            assert!(super::read_bounded_file(&link, 1024).is_err());
+        }
+
+        assert!(super::read_bounded_file(&path, 4).is_err());
 
         fs::remove_dir_all(&dir).unwrap();
     }
