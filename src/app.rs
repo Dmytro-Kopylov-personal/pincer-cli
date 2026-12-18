@@ -1,6 +1,7 @@
 use crate::api::{
-    extract_web_urls, parse_article_image_marker, story_key, ArticleImage, ArticleLink,
-    ArticleText, Comment, Feed, Story, StoryDetail,
+    extract_web_urls, is_valid_short_id, parse_article_image_marker, sanitize_single_line_text,
+    sanitize_story, story_key, ArticleImage, ArticleLink, ArticleText, Comment, Feed, Story,
+    StoryDetail,
 };
 use crate::cache::CachedStories;
 use crate::config::{ListDensity, Theme};
@@ -11,6 +12,7 @@ use ratatui_image::protocol::Protocol;
 use ratatui_image::sliced::SlicedProtocol;
 use ratatui_image::Resize;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::time::{Duration, Instant};
 
 const COMMENTS_CACHE_CAPACITY: usize = 24;
 const STORIES_CACHE_CAPACITY: usize = 50;
@@ -19,6 +21,7 @@ const IMAGE_CACHE_CAPACITY: usize = 32;
 const IMAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_INFINITE_STORIES: usize = 1_500;
 const MAX_BOOKMARKS: usize = 500;
+const PREFETCH_COOLDOWN: Duration = Duration::from_secs(300);
 pub const INLINE_IMAGE_MAX_ROWS: u16 = 14;
 pub const INLINE_IMAGE_MAX_COLS: u16 = 68;
 const INFINITE_SCROLL_LOOKAHEAD: usize = 15;
@@ -297,7 +300,7 @@ pub struct App {
     pub recent_story_keys: Vec<String>,
     stories_cache: HashMap<(Feed, u32), CachedStories>,
     stories_cache_order: VecDeque<(Feed, u32)>,
-    prefetch_started_feeds: HashSet<Feed>,
+    prefetch_started_feeds: HashMap<Feed, (u32, Instant)>,
     filtered_indices_cache: Vec<usize>,
     filtered_indices_dirty: bool,
     stories_version: u64,
@@ -395,7 +398,7 @@ impl App {
             recent_story_keys: Vec::new(),
             stories_cache: HashMap::new(),
             stories_cache_order: VecDeque::new(),
-            prefetch_started_feeds: HashSet::new(),
+            prefetch_started_feeds: HashMap::new(),
             feed_states: HashMap::new(),
             filtered_indices_cache: Vec::new(),
             filtered_indices_dirty: true,
@@ -586,7 +589,7 @@ impl App {
             return;
         }
         self.global_search_loading = false;
-        self.status = format!("Error searching HN: {err}");
+        self.status = format!("Error searching HN: {}", sanitize_single_line_text(&err));
         self.needs_redraw = true;
     }
 
@@ -742,6 +745,10 @@ impl App {
     }
 
     pub fn load_bookmarks(&mut self, mut bookmarks: Vec<Story>) {
+        bookmarks.retain(|s| is_valid_short_id(&s.short_id));
+        for story in &mut bookmarks {
+            sanitize_story(story);
+        }
         bookmarks.truncate(MAX_BOOKMARKS);
         self.bookmarks = bookmarks;
     }
@@ -955,8 +962,9 @@ impl App {
         self.image_lightbox_open = false;
         self.article_scroll = 0;
         self.clear_article_loading();
-        self.article_error = Some(message.clone());
-        self.status = message;
+        let clean = sanitize_single_line_text(&message);
+        self.article_error = Some(clean.clone());
+        self.status = clean;
         self.needs_redraw = true;
     }
 
@@ -1057,7 +1065,7 @@ impl App {
 
     pub fn apply_article_image_failed(&mut self, idx: usize, error: String) {
         if let Some(slot) = self.article_image_states.get_mut(idx) {
-            *slot = ArticleImageState::Failed(error);
+            *slot = ArticleImageState::Failed(sanitize_single_line_text(&error));
             self.article_images_version = self.article_images_version.wrapping_add(1);
             self.article_rows_key = None;
             self.needs_redraw = true;
@@ -1782,9 +1790,22 @@ impl App {
         }
     }
 
+    /// Returns `true` if a prefetch up to `target_max_page` should be spawned
+    /// for `feed`. Allows upgrading a shallow startup prefetch (e.g. page 2)
+    /// to a deep prefetch (e.g. page 20) on first visit, and re-enables
+    /// prefetching once the 300s cache TTL expires, while preventing duplicate
+    /// thread storms on rapid tab switching.
     #[must_use]
-    pub fn begin_feed_prefetch(&mut self, feed: Feed) -> bool {
-        self.prefetch_started_feeds.insert(feed)
+    pub fn begin_feed_prefetch(&mut self, feed: Feed, target_max_page: u32) -> bool {
+        let now = Instant::now();
+        if let Some(&(prev_max, started_at)) = self.prefetch_started_feeds.get(&feed) {
+            if target_max_page <= prev_max && started_at.elapsed() < PREFETCH_COOLDOWN {
+                return false;
+            }
+        }
+        self.prefetch_started_feeds
+            .insert(feed, (target_max_page, now));
+        true
     }
 
     pub fn invalidate_feed_story_cache(&mut self, feed: Feed) {
@@ -2526,9 +2547,7 @@ fn base64_encode(input: &[u8]) -> String {
 }
 
 fn image_approx_bytes(image: &DynamicImage) -> usize {
-    (image.width() as usize)
-        .saturating_mul(image.height() as usize)
-        .saturating_mul(4)
+    image.as_bytes().len()
 }
 
 fn same_story(a: &Story, b: &Story) -> bool {
@@ -3328,5 +3347,44 @@ mod tests {
         app.clear_comments_loading();
         assert!(app.pending_comment_feed.is_none());
         assert!(app.pending_comment_story_id.is_none());
+    }
+
+    #[test]
+    fn load_bookmarks_sanitizes_fields_and_drops_invalid_ids() {
+        let mut app = App::new();
+        let mut hostile = story("valid1", Feed::Hottest, "\x1b[31mTitle\x1b[0m\u{202E}!");
+        hostile.url = "https://user:pass@evil.example/phish".to_string();
+        let invalid = story("../escape", Feed::Hottest, "Bad ID");
+        app.load_bookmarks(vec![hostile, invalid]);
+        assert_eq!(app.bookmarks.len(), 1);
+        assert_eq!(app.bookmarks[0].short_id, "valid1");
+        assert_eq!(app.bookmarks[0].title, "Title!");
+        assert!(app.bookmarks[0].url.is_empty());
+    }
+
+    #[test]
+    fn begin_feed_prefetch_allows_deep_upgrade_and_blocks_duplicates() {
+        let mut app = App::new();
+        // Startup shallow prefetch for page 2
+        assert!(app.begin_feed_prefetch(Feed::HnTop, 2));
+        // Duplicate shallow prefetch is skipped
+        assert!(!app.begin_feed_prefetch(Feed::HnTop, 2));
+        assert!(!app.begin_feed_prefetch(Feed::HnTop, 1));
+        // Upgrading to deep prefetch on first visit is allowed
+        assert!(app.begin_feed_prefetch(Feed::HnTop, 20));
+        // Subsequent deep prefetch within TTL is skipped
+        assert!(!app.begin_feed_prefetch(Feed::HnTop, 20));
+    }
+
+    #[test]
+    fn error_status_paths_sanitize_ansi_sequences() {
+        let mut app = App::new();
+        app.fail_article("failed: \x1b]0;owned\x07boom\nline2".to_string());
+        assert_eq!(app.article_error.as_deref(), Some("failed: boom line2"));
+        assert_eq!(app.status, "failed: boom line2");
+
+        app.global_search_query = Some("rust".to_string());
+        app.fail_global_search("rust".to_string(), "\x1b[31merr\x1b[0m".to_string());
+        assert_eq!(app.status, "Error searching HN: err");
     }
 }

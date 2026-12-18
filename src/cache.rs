@@ -1,4 +1,7 @@
-use crate::api::{is_valid_short_id, Comment, Feed, Story, StoryDetail};
+use crate::api::{
+    deserialize_null_default, is_valid_short_id, sanitize_story, sanitize_story_detail, Comment,
+    Feed, Story, StoryDetail, MAX_HN_COMMENTS,
+};
 use crate::state::{read_bounded_file, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -11,6 +14,8 @@ const TTL_FRESH: Duration = Duration::from_secs(60);
 const TTL_STALE_MAX: Duration = Duration::from_secs(300);
 const MAX_CACHE_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DISK_CACHE_FILES: usize = 200;
+const PRUNE_EVERY_N_WRITES: usize = 20;
+const STALE_TEMP_FILE_AGE: Duration = Duration::from_secs(3600);
 const BG_CACHE_QUEUE_CAPACITY: usize = 64;
 
 struct CacheWriteJob {
@@ -26,11 +31,13 @@ fn cache_writer() -> Option<&'static SyncSender<CacheWriteJob>> {
             let spawn = std::thread::Builder::new()
                 .name("pincer-disk-cache".to_string())
                 .spawn(move || {
-                    let mut writes_since_prune = 0usize;
+                    // Start at PRUNE_EVERY_N_WRITES so even short sessions (<20
+                    // writes) trigger a prune on their first cache write.
+                    let mut writes_since_prune = PRUNE_EVERY_N_WRITES;
                     while let Ok(job) = rx.recv() {
                         let _ = write_atomic(&job.path, &job.json);
                         writes_since_prune += 1;
-                        if writes_since_prune >= 20 {
+                        if writes_since_prune >= PRUNE_EVERY_N_WRITES {
                             writes_since_prune = 0;
                             if let Some(dir) = job.path.parent() {
                                 prune_cache_dir(dir, MAX_DISK_CACHE_FILES);
@@ -47,21 +54,32 @@ fn prune_cache_dir(dir: &Path, max_files: usize) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<(PathBuf, SystemTime)> = entries
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let path = e.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                return None;
+    let now = SystemTime::now();
+    let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        // Reap orphaned atomic temp files left behind by crashed processes.
+        if file_name.starts_with('.') && file_name.contains(".tmp.") {
+            if now
+                .duration_since(mtime)
+                .is_ok_and(|age| age >= STALE_TEMP_FILE_AGE)
+            {
+                let _ = fs::remove_file(&path);
             }
-            let meta = fs::symlink_metadata(&path).ok()?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return None;
-            }
-            let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            Some((path, mtime))
-        })
-        .collect();
+            continue;
+        }
+        if path.extension().and_then(|s| s.to_str()) == Some("json") {
+            files.push((path, mtime));
+        }
+    }
     if files.len() <= max_files {
         return;
     }
@@ -166,13 +184,15 @@ pub fn load_stories_from_disk(feed: Feed, page: u32) -> Option<CachedStories> {
     let path = stories_cache_path(feed, page).ok()?;
     let json = read_bounded_file(&path, MAX_CACHE_FILE_BYTES).ok()?;
     let mut saved: SavedStories = serde_json::from_str(&json).ok()?;
+    saved.stories.retain(|s| is_valid_short_id(&s.short_id));
     // Cache files written before per-story source tags existed deserialize the
     // feed as the default. Restore it from the cache key for concrete feeds;
     // mixed-feed entries already carry each story's real source.
-    if !feed.is_mixed() {
-        for story in &mut saved.stories {
+    for story in &mut saved.stories {
+        if !feed.is_mixed() {
             story.feed = feed;
         }
+        sanitize_story(story);
     }
     Some(CachedStories::new(saved.stories))
 }
@@ -183,8 +203,11 @@ pub fn load_stories_from_disk(feed: Feed, page: u32) -> Option<CachedStories> {
 
 #[derive(Serialize, Deserialize)]
 struct SavedStoryDetail {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     title: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     url: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     comments: Vec<Comment>,
 }
 
@@ -222,15 +245,21 @@ pub fn save_comments_to_disk_bg(feed: Feed, short_id: String, detail: &StoryDeta
 pub fn load_comments_from_disk(feed: Feed, short_id: &str) -> Option<StoryDetail> {
     let path = comments_cache_path(feed, short_id)
         .ok()
-        .filter(|path| path.exists())
+        .filter(|path| fs::symlink_metadata(path).is_ok())
         .or_else(|| legacy_comments_cache_path(short_id).ok())?;
     let json = read_bounded_file(&path, MAX_CACHE_FILE_BYTES).ok()?;
-    let saved: SavedStoryDetail = serde_json::from_str(&json).ok()?;
-    Some(StoryDetail {
+    let mut saved: SavedStoryDetail = serde_json::from_str(&json).ok()?;
+    saved
+        .comments
+        .retain(|c| c.short_id.is_empty() || is_valid_short_id(&c.short_id));
+    saved.comments.truncate(MAX_HN_COMMENTS);
+    let mut detail = StoryDetail {
         title: saved.title,
         url: saved.url,
         comments: saved.comments,
-    })
+    };
+    sanitize_story_detail(&mut detail);
+    Some(detail)
 }
 
 #[cfg(test)]
@@ -248,5 +277,14 @@ mod tests {
         assert!(comments_cache_path(Feed::Hottest, "id\0evil").is_err());
         assert!(comments_cache_path(Feed::Hottest, "").is_err());
         assert!(legacy_comments_cache_path("../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn saved_story_detail_tolerates_null_fields() {
+        let detail: super::SavedStoryDetail =
+            serde_json::from_str(r#"{"title":null,"url":null,"comments":null}"#).unwrap();
+        assert!(detail.title.is_empty());
+        assert!(detail.url.is_empty());
+        assert!(detail.comments.is_empty());
     }
 }

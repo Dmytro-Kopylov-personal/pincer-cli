@@ -66,7 +66,10 @@ pub fn resolve(
             if let Some(feed) = startup.feed.as_deref() {
                 match api::Feed::from_str(feed) {
                     Ok(parsed) => startup_feed = parsed,
-                    Err(err) => app.status = format!("Config warning: {}", err),
+                    Err(err) => {
+                        app.status =
+                            format!("Config warning: {}", api::sanitize_single_line_text(&err));
+                    }
                 }
             }
             if let Some(page) = startup.page {
@@ -143,19 +146,28 @@ pub fn resolve(
     if let Ok(value) = std::env::var("PINCER_KEYMAP") {
         match value.parse::<KeymapPreset>() {
             Ok(parsed) => preset = parsed,
-            Err(err) => app.status = format!("Config warning: {}", err),
+            Err(err) => {
+                app.status = format!("Config warning: {}", api::sanitize_single_line_text(&err));
+            }
         }
     }
     if let Ok(value) = std::env::var("PINCER_STARTUP_FEED") {
         match api::Feed::from_str(&value) {
             Ok(feed) => startup_feed = feed,
-            Err(err) => app.status = format!("Config warning: {}", err),
+            Err(err) => {
+                app.status = format!("Config warning: {}", api::sanitize_single_line_text(&err));
+            }
         }
     }
     if let Ok(value) = std::env::var("PINCER_STARTUP_PAGE") {
         match value.parse::<u32>() {
             Ok(page) => startup_page = page.max(1),
-            Err(err) => app.status = format!("Config warning: invalid startup page: {}", err),
+            Err(err) => {
+                app.status = format!(
+                    "Config warning: invalid startup page: {}",
+                    api::sanitize_single_line_text(&err.to_string())
+                );
+            }
         }
     }
     if let Some(value) = parse_env_bool("PINCER_STARTUP_RESTORE_FEED_PAGE", app) {
@@ -167,13 +179,17 @@ pub fn resolve(
     if let Ok(value) = std::env::var("PINCER_THEME") {
         match value.parse::<config::Theme>() {
             Ok(parsed) => theme = parsed,
-            Err(err) => app.status = format!("Config warning: {}", err),
+            Err(err) => {
+                app.status = format!("Config warning: {}", api::sanitize_single_line_text(&err));
+            }
         }
     }
     if let Ok(value) = std::env::var("PINCER_DENSITY") {
         match value.parse::<config::ListDensity>() {
             Ok(parsed) => density = parsed,
-            Err(err) => app.status = format!("Config warning: {}", err),
+            Err(err) => {
+                app.status = format!("Config warning: {}", api::sanitize_single_line_text(&err));
+            }
         }
     }
     if let Some(value) = parse_env_bool("PINCER_IMAGES", app) {
@@ -251,7 +267,11 @@ fn parse_env_u32(var_name: &str, app: &mut App) -> Option<u32> {
     match value.parse::<u32>() {
         Ok(parsed) => Some(parsed),
         Err(err) => {
-            app.status = format!("Config warning: invalid {}: {}", var_name, err);
+            app.status = format!(
+                "Config warning: invalid {}: {}",
+                var_name,
+                api::sanitize_single_line_text(&err.to_string())
+            );
             None
         }
     }
@@ -262,7 +282,11 @@ fn parse_env_u64(var_name: &str, app: &mut App) -> Option<u64> {
     match value.parse::<u64>() {
         Ok(parsed) => Some(parsed),
         Err(err) => {
-            app.status = format!("Config warning: invalid {}: {}", var_name, err);
+            app.status = format!(
+                "Config warning: invalid {}: {}",
+                var_name,
+                api::sanitize_single_line_text(&err.to_string())
+            );
             None
         }
     }
@@ -273,7 +297,11 @@ fn parse_env_usize(var_name: &str, app: &mut App) -> Option<usize> {
     match value.parse::<usize>() {
         Ok(parsed) => Some(parsed),
         Err(err) => {
-            app.status = format!("Config warning: invalid {}: {}", var_name, err);
+            app.status = format!(
+                "Config warning: invalid {}: {}",
+                var_name,
+                api::sanitize_single_line_text(&err.to_string())
+            );
             None
         }
     }

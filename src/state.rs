@@ -44,7 +44,7 @@ pub struct PersistedState {
 
 pub fn load_state() -> anyhow::Result<Option<PersistedState>> {
     let path = state_file_path()?;
-    if !path.exists() {
+    if fs::symlink_metadata(&path).is_err() {
         return Ok(None);
     }
     let content = read_bounded_file(&path, MAX_STATE_FILE_BYTES)
@@ -60,11 +60,40 @@ pub fn save_state(state: &PersistedState) -> anyhow::Result<()> {
     write_atomic(&path, &json)
 }
 
-pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> anyhow::Result<String> {
-    let meta =
-        fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        anyhow::bail!("refusing to read symlink {}", path.display());
+fn read_bounded_file_inner(
+    path: &Path,
+    max_bytes: usize,
+    follow_symlinks: bool,
+) -> anyhow::Result<String> {
+    #[cfg(not(unix))]
+    if !follow_symlinks {
+        let meta =
+            fs::symlink_metadata(path).with_context(|| format!("inspecting {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!("refusing to read symlink {}", path.display());
+        }
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NONBLOCK prevents hanging on FIFOs/devices; O_NOFOLLOW atomically
+        // prevents TOCTOU symlink swaps on state and cache files.
+        let mut flags = libc::O_NONBLOCK;
+        if !follow_symlinks {
+            flags |= libc::O_NOFOLLOW;
+        }
+        opts.custom_flags(flags);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("inspecting {}", path.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("refusing to read non-regular file {}", path.display());
     }
     if meta.len() > max_bytes as u64 {
         anyhow::bail!(
@@ -72,7 +101,6 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> anyhow::Result
             path.display()
         );
     }
-    let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut bytes = Vec::new();
     file.take(max_bytes.saturating_add(1) as u64)
         .read_to_end(&mut bytes)
@@ -84,6 +112,17 @@ pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> anyhow::Result
         );
     }
     String::from_utf8(bytes).with_context(|| format!("decoding UTF-8 from {}", path.display()))
+}
+
+pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> anyhow::Result<String> {
+    read_bounded_file_inner(path, max_bytes, false)
+}
+
+/// Reads user configuration (`config.json`), permitting symlinks (e.g. Stow,
+/// Nix, or chezmoi dotfile managers) while still rejecting FIFOs, devices,
+/// directories, and oversized files.
+pub(crate) fn read_bounded_config_file(path: &Path, max_bytes: usize) -> anyhow::Result<String> {
+    read_bounded_file_inner(path, max_bytes, true)
 }
 
 struct TempFileGuard {
@@ -109,26 +148,44 @@ impl Drop for TempFileGuard {
 }
 
 pub(crate) fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
-            anyhow::bail!("refusing to use symlinked directory {}", dir.display());
+    let existed = match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing to use symlinked directory {}", dir.display());
+            }
+            if !meta.is_dir() {
+                anyhow::bail!("expected directory at {}", dir.display());
+            }
+            true
         }
-    }
+        Err(_) => false,
+    };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        if !dir.exists() {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        if !existed {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)
                 .with_context(|| format!("creating private directory {}", dir.display()))?;
         }
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        // Open the directory fd with O_NOFOLLOW | O_DIRECTORY and apply fchmod
+        // on the open descriptor to prevent TOCTOU symlink replacement.
+        if let Ok(dir_fd) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+            .open(dir)
+        {
+            let _ = dir_fd.set_permissions(fs::Permissions::from_mode(0o700));
+        }
     }
     #[cfg(not(unix))]
     {
-        fs::create_dir_all(dir).with_context(|| format!("creating directory {}", dir.display()))?;
+        if !existed {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("creating directory {}", dir.display()))?;
+        }
     }
     Ok(())
 }
@@ -285,9 +342,16 @@ mod tests {
             symlink(&path, &link).unwrap();
             assert!(write_atomic(&link, "{}").is_err());
             assert!(super::read_bounded_file(&link, 1024).is_err());
+            // Config reader allows symlinked dotfiles while still bounding size and regular-file type.
+            assert_eq!(
+                super::read_bounded_config_file(&link, 1024).unwrap(),
+                "{\"value\":2}"
+            );
         }
 
         assert!(super::read_bounded_file(&path, 4).is_err());
+        assert!(super::read_bounded_file(&dir, 1024).is_err());
+        assert!(super::read_bounded_config_file(&dir, 1024).is_err());
 
         fs::remove_dir_all(&dir).unwrap();
     }

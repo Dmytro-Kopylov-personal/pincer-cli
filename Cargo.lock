@@ -1655,6 +1655,7 @@ dependencies = [
  "dom_smoothie",
  "flate2",
  "image",
+ "libc",
  "open",
  "proptest",
  "ratatui",

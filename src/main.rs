@@ -165,8 +165,10 @@ fn main() -> Result<()> {
 
     // Detect terminal graphics protocol only when images are enabled and stdio
     // is a real TTY (avoids probing stdio or toggling tmux allow-passthrough
-    // unnecessarily when images are disabled).
-    let picker = if settings.images && io::stdin().is_terminal() && io::stdout().is_terminal() {
+    // unnecessarily when images are disabled). If the user starts with images
+    // disabled and toggles them on later, we probe lazily once inside `run()`.
+    let picker_probed = settings.images && io::stdin().is_terminal() && io::stdout().is_terminal();
+    let picker = if picker_probed {
         Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
     } else {
         Picker::halfblocks()
@@ -253,6 +255,18 @@ fn main() -> Result<()> {
     result
 }
 
+fn probe_image_picker_live(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> Option<Picker> {
+    let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
+    let _ = disable_raw_mode();
+    let picker = Picker::from_query_stdio().ok();
+    let _ = enable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+    let _ = terminal.clear();
+    picker
+}
+
 fn run(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
@@ -262,6 +276,8 @@ fn run(
     restored: RestoredState,
     settings: settings::RuntimeSettings,
 ) -> Result<()> {
+    let mut picker_probed =
+        settings.images && io::stdin().is_terminal() && io::stdout().is_terminal();
     let RestoredState {
         selection: restored_selection,
         story: restored_story,
@@ -329,7 +345,7 @@ fn run(
             if app.nav_mode == NavMode::Infinite {
                 app.reset_stories();
             } else {
-                app.invalidate_page_cache(app.feed, app.page);
+                app.invalidate_feed_story_cache(app.feed);
             }
             refresh_stories(
                 app,
@@ -476,14 +492,50 @@ fn run(
         if had_input {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if key.modifiers.contains(KeyModifiers::CONTROL) {
-                        if matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
-                            app.request_quit();
-                        }
+                    if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
+                    {
+                        app.request_quit();
                         continue;
                     }
-                    if key.modifiers.contains(KeyModifiers::ALT) {
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META)
+                    {
                         continue;
+                    }
+                    let allow_alt_symbol = app.is_search_mode()
+                        && matches!(key.code, KeyCode::Char(ch) if !ch.is_control());
+                    if key.modifiers.contains(KeyModifiers::CONTROL) {
+                        // Allow AltGr (Ctrl+Alt) printable symbols in search mode.
+                        if !(allow_alt_symbol && key.modifiers.contains(KeyModifiers::ALT)) {
+                            continue;
+                        }
+                    } else if key.modifiers.contains(KeyModifiers::ALT) && !allow_alt_symbol {
+                        continue;
+                    }
+                    // If the user started with `images = false` and activates
+                    // images or the lightbox in Article view, probe the
+                    // terminal graphics protocol once before fetching images.
+                    if !picker_probed
+                        && matches!(app.current_view(), View::Article)
+                        && !app.is_search_mode()
+                        && !app.link_picker_open
+                        && !app.is_help_visible()
+                        && io::stdin().is_terminal()
+                        && io::stdout().is_terminal()
+                    {
+                        let action = keymap.action_for(KeyContext::Article, key.code);
+                        let activating_images = (matches!(action, Some(KeyAction::ToggleImages))
+                            && !app.images_enabled)
+                            || (matches!(action, Some(KeyAction::ToggleImageLightbox))
+                                && !app.article_images.is_empty());
+                        if activating_images {
+                            picker_probed = true;
+                            if let Some(picker) = probe_image_picker_live(terminal) {
+                                app.set_image_picker(picker);
+                            }
+                        }
                     }
                     handle_key(
                         app,
@@ -687,9 +739,14 @@ fn handle_key(
             }
             _ if matches!(code, KeyCode::Char(_)) => {
                 if let KeyCode::Char(ch) = code {
-                    app.search_input.push(ch);
-                    if !is_global && matches!(app.current_view(), View::List) {
-                        app.sync_live_list_search();
+                    if !ch.is_control()
+                        && !('\u{0080}'..='\u{009f}').contains(&ch)
+                        && (ch == ' ' || !api::sanitize_terminal_text(&ch.to_string()).is_empty())
+                    {
+                        app.search_input.push(ch);
+                        if !is_global && matches!(app.current_view(), View::List) {
+                            app.sync_live_list_search();
+                        }
                     }
                 }
             }
@@ -1091,7 +1148,10 @@ fn apply_comments_load_results(app: &mut App, comments_rx: &Receiver<CommentsLoa
                     }
                     (true, CommentsLoadStage::Final, Err(error_message)) => {
                         app.clear_comments_loading();
-                        app.status = format!("Error fetching comments: {}", error_message);
+                        app.status = format!(
+                            "Error fetching comments: {}",
+                            api::sanitize_single_line_text(&error_message)
+                        );
                     }
                     _ => {}
                 }
@@ -1355,7 +1415,10 @@ fn apply_stories_load_results(
                     }
                     Err(error_message) => {
                         if app.nav_mode != NavMode::Infinite {
-                            app.status = format!("Error fetching stories: {}", error_message);
+                            app.status = format!(
+                                "Error fetching stories: {}",
+                                api::sanitize_single_line_text(&error_message)
+                            );
                         }
                     }
                 }
@@ -1375,7 +1438,8 @@ fn ensure_feed_prefetch(
 ) {
     // Prefetching the mixed feed would duplicate every provider request; its
     // pages are fetched on demand by the normal refresh path instead.
-    if feed.is_mixed() || count == 0 || !app.begin_feed_prefetch(feed) {
+    let target_max_page = start_page.saturating_add(count.saturating_sub(1));
+    if feed.is_mixed() || count == 0 || !app.begin_feed_prefetch(feed, target_max_page) {
         return;
     }
     let sender = prefetch_tx.clone();

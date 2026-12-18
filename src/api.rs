@@ -2,13 +2,17 @@ use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
+use std::future::Future;
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const USER_AGENT: &str =
     "pincer-cli (terminal news client; https://github.com/Dmytro-Kopylov-personal/pincer-cli)";
@@ -26,9 +30,11 @@ const PDFTOTEXT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Upper bound for a single article image download.
 const MAX_ARTICLE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Maximum decoded image dimensions accepted before decoding pixel buffers.
-const MAX_IMAGE_DIMENSION: u32 = 4096;
-/// Maximum pixel allocation allowed by `image` decoder (64 MiB).
-const MAX_IMAGE_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 3072;
+/// Maximum uncompressed RGBA pixel footprint (36 MiB) accepted before decode.
+const MAX_IMAGE_RGBA_BYTES: u64 = 36 * 1024 * 1024;
+/// Maximum pixel allocation allowed by `image` decoder (80 MiB).
+const MAX_IMAGE_DECODE_ALLOC: u64 = 80 * 1024 * 1024;
 /// Maximum image dimension retained in memory for terminal inline/lightbox display.
 const MAX_RETAINED_IMAGE_DIM: u32 = 1600;
 /// Maximum URL length accepted for web opening, fetching, and clipboard copy.
@@ -36,7 +42,7 @@ pub const MAX_WEB_URL_LEN: usize = 32_768;
 /// Maximum HN comment tree recursion depth.
 const MAX_HN_COMMENT_DEPTH: usize = 64;
 /// Maximum total HN comments collected for a single thread.
-const MAX_HN_COMMENTS: usize = 4_000;
+pub(crate) const MAX_HN_COMMENTS: usize = 4_000;
 /// Maximum DOM elements parsed by readability.
 const MAX_READABILITY_ELEMENTS: usize = 100_000;
 /// Maximum number of images extracted per article.
@@ -50,6 +56,8 @@ pub const ARTICLE_IMAGE_MARKER_PREFIX: &str = "[[PINCER_IMG:";
 /// unreadable (paywall, JavaScript-only site, or a non-article page).
 const MIN_ARTICLE_TEXT_CHARS: usize = 40;
 static HTTP_CLIENT: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
+static UNTRUSTED_HTTP_CLIENT: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
+static IMG_MARKER_SEQ: AtomicU64 = AtomicU64::new(1);
 static CUSTOM_RSS_FEEDS: Mutex<Vec<RssFeedSource>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,8 +112,11 @@ pub fn set_runtime_config(config: ApiRuntimeConfig) {
     if let Ok(mut current) = API_RUNTIME_CONFIG.lock() {
         *current = config;
     }
-    // Invalidate cached client so it's rebuilt with new timeouts
+    // Invalidate cached clients so they are rebuilt with new timeouts.
     if let Ok(mut client) = HTTP_CLIENT.lock() {
+        *client = None;
+    }
+    if let Ok(mut client) = UNTRUSTED_HTTP_CLIENT.lock() {
         *client = None;
     }
 }
@@ -114,7 +125,7 @@ fn runtime_config() -> ApiRuntimeConfig {
     API_RUNTIME_CONFIG.lock().map(|c| *c).unwrap_or_default()
 }
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
     T: Default + Deserialize<'de>,
     D: Deserializer<'de>,
@@ -230,18 +241,20 @@ pub fn extract_web_urls(text: &str) -> Vec<ArticleLink> {
             .find(|ch: char| ch.is_whitespace() || matches!(ch, ')' | ']' | '>' | '"' | '\''))
             .unwrap_or(from_url.len());
         let raw = from_url[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']);
-        if is_web_url(raw) && seen.insert(raw.to_string()) {
-            let label = url::Url::parse(raw)
-                .ok()
-                .and_then(|u| {
-                    u.host_str()
-                        .map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())
-                })
-                .unwrap_or_else(|| raw.to_string());
-            links.push(ArticleLink {
-                url: raw.to_string(),
-                label,
-            });
+        if let Some(canonical) = normalize_web_url(raw) {
+            if seen.insert(canonical.clone()) {
+                let label = url::Url::parse(&canonical)
+                    .ok()
+                    .and_then(|u| {
+                        u.host_str()
+                            .map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())
+                    })
+                    .unwrap_or_else(|| canonical.clone());
+                links.push(ArticleLink {
+                    url: canonical,
+                    label,
+                });
+            }
         }
         rest = &from_url[end.max(1)..];
     }
@@ -508,17 +521,25 @@ pub fn sanitize_terminal_text(text: &str) -> String {
                 // CSI sequence: ESC [ ... <final byte 0x40..=0x7E>
                 Some('[') => {
                     chars.next();
-                    for next in chars.by_ref() {
+                    while let Some(&next) = chars.peek() {
+                        if matches!(next, '\n' | '\r') {
+                            break;
+                        }
+                        chars.next();
                         if ('@'..='~').contains(&next) {
                             break;
                         }
                     }
                 }
-                // OSC / DCS / APC / PM / SOS: terminated by BEL or ST (ESC \)
+                // OSC / DCS / APC / PM / SOS: terminated by BEL, C1 ST, or ESC \
                 Some(']' | 'P' | '_' | '^' | 'X') => {
                     chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\x07' {
+                    while let Some(&next) = chars.peek() {
+                        if matches!(next, '\n' | '\r') {
+                            break;
+                        }
+                        chars.next();
+                        if next == '\x07' || next == '\u{009c}' {
                             break;
                         }
                         if next == '\x1b' && chars.peek() == Some(&'\\') {
@@ -527,11 +548,11 @@ pub fn sanitize_terminal_text(text: &str) -> String {
                         }
                     }
                 }
-                // 2-byte ESC sequence
-                Some(_) => {
+                // 2-byte ESC sequence (never consume a newline)
+                Some(next) if !matches!(next, '\n' | '\r') => {
                     chars.next();
                 }
-                None => {}
+                Some(_) | None => {}
             }
             continue;
         }
@@ -566,7 +587,7 @@ pub fn sanitize_single_line_text(text: &str) -> String {
         .to_string()
 }
 
-fn sanitize_story(story: &mut Story) {
+pub(crate) fn sanitize_story(story: &mut Story) {
     story.title = sanitize_single_line_text(&story.title);
     story.submitter_user = sanitize_single_line_text(&story.submitter_user);
     story.tags = story
@@ -576,17 +597,44 @@ fn sanitize_story(story: &mut Story) {
         .filter(|t| !t.is_empty())
         .collect();
     story.description_plain = sanitize_terminal_text(&story.description_plain);
-    story.url = sanitize_single_line_text(&story.url);
-    story.comments_url = sanitize_single_line_text(&story.comments_url);
+    story.url = {
+        let cleaned = sanitize_single_line_text(&story.url);
+        if cleaned.is_empty() {
+            String::new()
+        } else {
+            normalize_web_url(&cleaned).unwrap_or_default()
+        }
+    };
+    story.comments_url = {
+        let cleaned = sanitize_single_line_text(&story.comments_url);
+        if cleaned.is_empty() {
+            String::new()
+        } else {
+            normalize_web_url(&cleaned).unwrap_or_default()
+        }
+    };
 }
 
-fn sanitize_story_detail(detail: &mut StoryDetail) {
+pub(crate) fn sanitize_story_detail(detail: &mut StoryDetail) {
     detail.title = sanitize_single_line_text(&detail.title);
-    detail.url = sanitize_single_line_text(&detail.url);
+    detail.url = {
+        let cleaned = sanitize_single_line_text(&detail.url);
+        if cleaned.is_empty() {
+            String::new()
+        } else {
+            normalize_web_url(&cleaned).unwrap_or_default()
+        }
+    };
     for c in &mut detail.comments {
         c.commenting_user = sanitize_single_line_text(&c.commenting_user);
         c.comment_plain = sanitize_terminal_text(&c.comment_plain);
     }
+}
+
+fn neutralize_image_markers(text: &str) -> String {
+    // Replace with a non-overlapping prefix so inputs like `[[[PINCER_IMG:0]]`
+    // cannot collapse into a valid `[[PINCER_IMG:...]]` marker.
+    text.replace(ARTICLE_IMAGE_MARKER_PREFIX, "[PINCER-IMG:")
 }
 
 /// Validates a provider story/comment identifier against a strict ASCII
@@ -625,7 +673,9 @@ fn extract_plain_article_text(raw: &str) -> anyhow::Result<ArticleText> {
     if looks_like_binary_text(raw) {
         anyhow::bail!("binary content cannot be previewed in the terminal");
     }
-    let text = sanitize_terminal_text(raw).trim().to_string();
+    let text = neutralize_image_markers(&sanitize_terminal_text(raw))
+        .trim()
+        .to_string();
     if text.chars().count() < MIN_ARTICLE_TEXT_CHARS {
         anyhow::bail!("no readable article content found");
     }
@@ -712,7 +762,8 @@ fn extract_pdf_via_pdftotext(bytes: &[u8]) -> Option<String> {
                 Ok(Some(status)) => {
                     let _ = writer.join();
                     out_bytes = reader.join().unwrap_or_default();
-                    return !status.success();
+                    let hit_cap = out_bytes.len() > MAX_PDF_TEXT_BYTES;
+                    return !status.success() && !hit_cap;
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
@@ -738,7 +789,12 @@ fn extract_pdf_via_pdftotext(bytes: &[u8]) -> Option<String> {
         return None;
     }
     if out_bytes.len() > MAX_PDF_TEXT_BYTES {
-        out_bytes.truncate(MAX_PDF_TEXT_BYTES);
+        let mut cut = MAX_PDF_TEXT_BYTES;
+        let floor = cut.saturating_sub(3);
+        while cut > floor && (out_bytes[cut] & 0b1100_0000) == 0b1000_0000 {
+            cut -= 1;
+        }
+        out_bytes.truncate(cut);
     }
     Some(String::from_utf8_lossy(&out_bytes).into_owned())
 }
@@ -847,7 +903,8 @@ fn extract_text_operators(content: &[u8], out: &mut String) {
             continue;
         }
         if content[i] == b'(' {
-            let (s, next_i) = parse_pdf_literal_string(content, i + 1);
+            let remaining = MAX_PDF_TEXT_BYTES.saturating_sub(out.len());
+            let (s, next_i) = parse_pdf_literal_string(content, i + 1, remaining);
             out.push_str(&s);
             i = next_i;
             continue;
@@ -866,10 +923,10 @@ fn extract_text_operators(content: &[u8], out: &mut String) {
     }
 }
 
-fn parse_pdf_literal_string(bytes: &[u8], mut i: usize) -> (String, usize) {
+fn parse_pdf_literal_string(bytes: &[u8], mut i: usize, max_bytes: usize) -> (String, usize) {
     let mut s = String::new();
     let mut depth = 1usize;
-    while i < bytes.len() && depth > 0 {
+    while i < bytes.len() && depth > 0 && s.len() < max_bytes {
         let b = bytes[i];
         i += 1;
         if b == b'\\' && i < bytes.len() {
@@ -913,7 +970,7 @@ fn parse_pdf_literal_string(bytes: &[u8], mut i: usize) -> (String, usize) {
 }
 
 fn normalize_pdf_text(raw: &str) -> String {
-    let sanitized = sanitize_terminal_text(raw);
+    let sanitized = neutralize_image_markers(&sanitize_terminal_text(raw));
     let mut lines: Vec<String> = Vec::new();
     let mut blank_run = 0usize;
     for line in sanitized.lines() {
@@ -941,17 +998,15 @@ fn resolve_previewable_image_url(raw_src: &str, base_url: &str) -> Option<String
     } else {
         candidate.to_string()
     };
-    if !is_web_url(&resolved) {
-        return None;
-    }
-    let path_lower = url::Url::parse(&resolved)
+    let canonical = normalize_web_url(&resolved)?;
+    let path_lower = url::Url::parse(&canonical)
         .ok()
         .map(|u| u.path().to_ascii_lowercase())
         .unwrap_or_default();
     if path_lower.ends_with(".svg") || path_lower.ends_with(".ico") {
         return None;
     }
-    Some(resolved)
+    Some(canonical)
 }
 
 fn is_tiny_pixel_attr(val: Option<String>) -> bool {
@@ -985,7 +1040,7 @@ fn extract_images_and_marked_text(
         } else {
             Some(href.trim().to_string())
         };
-        let Some(url) = resolved.filter(|u| is_web_url(u)) else {
+        let Some(url) = resolved.and_then(|u| normalize_web_url(&u)) else {
             continue;
         };
         if !seen_links.insert(url.clone()) {
@@ -1014,6 +1069,21 @@ fn extract_images_and_marked_text(
     // already referenced in the body.
     let mut lead_candidate: Option<String> =
         lead_image.and_then(|src| resolve_previewable_image_url(src, base_url));
+
+    // Generate a fresh per-call placeholder prefix that does not appear
+    // anywhere in the untrusted input, so page text cannot forge inline image
+    // markers.
+    let tmp_prefix = loop {
+        let seq = IMG_MARKER_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = format!("__PINCER_TMP_{seq:x}_{nanos:x}_");
+        if !content_html.contains(&candidate) && !fallback_text.contains(&candidate) {
+            break candidate;
+        }
+    };
 
     let img_nodes = doc.select("img");
     let mut replaced_any = false;
@@ -1045,9 +1115,7 @@ fn extract_images_and_marked_text(
             .unwrap_or_default();
         let idx = images.len();
         images.push(ArticleImage { url: resolved, alt });
-        // Use a temporary non-spoofable internal marker first so literal
-        // `[[PINCER_IMG:...]]` strings in untrusted page text can be neutralized.
-        node.replace_with_html(format!("<p>\n__PINCER_REAL_IMG_{idx}__\n</p>"));
+        node.replace_with_html(format!("<p>\n{tmp_prefix}{idx}__\n</p>"));
         replaced_any = true;
     }
 
@@ -1060,10 +1128,10 @@ fn extract_images_and_marked_text(
     };
     // Neutralize any spoofed sentinel markers that came from untrusted page text,
     // then restore only the markers we legitimately inserted above.
-    body = body.replace(ARTICLE_IMAGE_MARKER_PREFIX, "[PINCER_IMG:");
+    body = neutralize_image_markers(&body);
     if replaced_any {
         for idx in 0..images.len() {
-            let tmp = format!("__PINCER_REAL_IMG_{idx}__");
+            let tmp = format!("{tmp_prefix}{idx}__");
             let real = format!("{ARTICLE_IMAGE_MARKER_PREFIX}{idx}]]");
             body = body.replace(&tmp, &real);
         }
@@ -1093,7 +1161,7 @@ fn extract_images_and_marked_text(
 /// bombs), and downscales huge bitmaps before retaining them in memory.
 pub fn fetch_article_image(url: &str) -> anyhow::Result<image::DynamicImage> {
     let canonical = validate_public_web_url(url)?;
-    let client = http_client()?;
+    let client = untrusted_http_client()?;
     let resp = client
         .get(&canonical)
         .header(
@@ -1134,7 +1202,10 @@ pub fn decode_bounded_image(bytes: &[u8]) -> anyhow::Result<image::DynamicImage>
     if w < 16 || h < 16 {
         anyhow::bail!("ignoring tiny icon ({w}x{h})");
     }
-    if w > MAX_IMAGE_DIMENSION || h > MAX_IMAGE_DIMENSION {
+    if w > MAX_IMAGE_DIMENSION
+        || h > MAX_IMAGE_DIMENSION
+        || u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) > MAX_IMAGE_RGBA_BYTES
+    {
         anyhow::bail!("image dimensions too large ({w}x{h})");
     }
 
@@ -1150,11 +1221,27 @@ pub fn decode_bounded_image(bytes: &[u8]) -> anyhow::Result<image::DynamicImage>
     let decoded = reader
         .decode()
         .map_err(|err| anyhow::anyhow!("image decode failed: {err}"))?;
-    if decoded.width() > MAX_RETAINED_IMAGE_DIM || decoded.height() > MAX_RETAINED_IMAGE_DIM {
-        Ok(decoded.thumbnail(MAX_RETAINED_IMAGE_DIM, MAX_RETAINED_IMAGE_DIM))
-    } else {
-        Ok(decoded)
-    }
+    let resized =
+        if decoded.width() > MAX_RETAINED_IMAGE_DIM || decoded.height() > MAX_RETAINED_IMAGE_DIM {
+            decoded.thumbnail(MAX_RETAINED_IMAGE_DIM, MAX_RETAINED_IMAGE_DIM)
+        } else {
+            decoded
+        };
+    // Normalize 16-bit / float pixel buffers to 8-bit so high-bit-depth PNGs
+    // cannot double retained RAM usage.
+    let normalized = match resized {
+        image::DynamicImage::ImageRgb16(_) | image::DynamicImage::ImageRgb32F(_) => {
+            image::DynamicImage::ImageRgb8(resized.to_rgb8())
+        }
+        image::DynamicImage::ImageRgba16(_)
+        | image::DynamicImage::ImageRgba32F(_)
+        | image::DynamicImage::ImageLuma16(_)
+        | image::DynamicImage::ImageLumaA16(_) => {
+            image::DynamicImage::ImageRgba8(resized.to_rgba8())
+        }
+        other => other,
+    };
+    Ok(normalized)
 }
 
 fn strip_duplicate_leading_title(title: &str, text: String) -> String {
@@ -1189,9 +1276,7 @@ fn count_non_marker_chars(text: &str) -> usize {
 /// (e.g. minimalist blogs, `<pre>` posts, RFCs, or non-standard layouts).
 fn extract_fallback_html_text(html: &str, url: &str) -> Option<ArticleText> {
     let doc = dom_smoothie::dom_query::Document::from(html);
-    let title = sanitize_terminal_text(&doc.select("title").text())
-        .trim()
-        .to_string();
+    let title = sanitize_single_line_text(&doc.select("title").text());
     doc.select("script, style, noscript, template, svg, iframe, nav, footer, aside, form")
         .remove();
     let container_html = [
@@ -1324,7 +1409,7 @@ fn fetch_article_payload_with_retry(
     url: &str,
     pdf_hint: bool,
 ) -> anyhow::Result<FetchedArticlePayload> {
-    let client = http_client()?;
+    let client = untrusted_http_client()?;
     let cfg = runtime_config();
     let max_attempts = cfg.retry_attempts.max(1);
     let mut last_error: Option<anyhow::Error> = None;
@@ -1475,6 +1560,9 @@ pub fn normalize_web_url(raw: &str) -> Option<String> {
     if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
         return None;
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
     Some(parsed.into())
 }
 
@@ -1488,7 +1576,8 @@ pub fn is_web_url(url: &str) -> bool {
 
 /// Returns true only for globally routable public IP addresses (rejecting
 /// loopback, RFC1918 private, link-local/metadata, CGNAT, multicast,
-/// unspecified, documentation, benchmarking, and reserved ranges).
+/// unspecified, documentation, benchmarking, NAT64, 6to4, Teredo, ORCHID,
+/// IPv4-compatible/translated, and reserved ranges).
 #[must_use]
 pub fn is_public_ip(ip: IpAddr) -> bool {
     match ip {
@@ -1497,26 +1586,32 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_public_ipv4(mapped);
             }
-            let seg0 = v6.segments()[0];
-            let seg1 = v6.segments()[1];
-            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
-            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
-            let is_site_local = (seg0 & 0xffc0) == 0xfec0;
-            let is_documentation = seg0 == 0x2001 && seg1 == 0x0db8;
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || is_unique_local
-                || is_link_local
-                || is_site_local
-                || is_documentation)
+            let [seg0, seg1, seg2, ..] = v6.segments();
+            // Strictly require IANA Global Unicast (2000::/3). This rejects
+            // unspecified (::/128), loopback (::1/128), IPv4-compatible (::/96),
+            // IPv4-translated (::ffff:0:0:0/96), NAT64 (64:ff9b::/96,
+            // 64:ff9b:1::/48), Discard (100::/64), ULA (fc00::/7), link-local
+            // (fe80::/10), site-local (fec0::/10), and multicast (ff00::/8).
+            if (seg0 & 0xe000) != 0x2000 {
+                return false;
+            }
+            let is_teredo = seg0 == 0x2001 && seg1 == 0x0000;
+            let is_benchmarking = seg0 == 0x2001 && seg1 == 0x0002 && seg2 == 0x0000;
+            let is_orchid =
+                seg0 == 0x2001 && ((seg1 & 0xfff0) == 0x0010 || (seg1 & 0xfff0) == 0x0020);
+            let is_documentation =
+                (seg0 == 0x2001 && seg1 == 0x0db8) || (seg0 == 0x3fff && (seg1 & 0xf000) == 0x0000);
+            let is_6to4 = seg0 == 0x2002;
+            !(is_teredo || is_benchmarking || is_orchid || is_documentation || is_6to4)
         }
     }
 }
 
 fn is_public_ipv4(v4: Ipv4Addr) -> bool {
-    let [a, b, _, _] = v4.octets();
+    let [a, b, c, _] = v4.octets();
     let is_cgnat = a == 100 && (64..=127).contains(&b);
+    let is_ietf_protocol = a == 192 && b == 0 && c == 0;
+    let is_6to4_relay = a == 192 && b == 88 && c == 99;
     let is_benchmarking = a == 198 && (b == 18 || b == 19);
     let is_this_network = a == 0;
     let is_reserved = a >= 240;
@@ -1528,6 +1623,8 @@ fn is_public_ipv4(v4: Ipv4Addr) -> bool {
         || v4.is_multicast()
         || v4.is_unspecified()
         || is_cgnat
+        || is_ietf_protocol
+        || is_6to4_relay
         || is_benchmarking
         || is_this_network
         || is_reserved)
@@ -1581,32 +1678,89 @@ pub fn validate_public_web_url(raw: &str) -> anyhow::Result<String> {
 
 struct PublicOnlyResolver;
 
+struct OffloadDnsState {
+    result: Option<Result<Vec<SocketAddr>, std::io::Error>>,
+    waker: Option<Waker>,
+}
+
+/// Runs blocking OS DNS resolution on a dedicated worker thread so
+/// `reqwest::blocking::Client`'s single-threaded Tokio runtime and timeout
+/// timers are never stalled by slow `getaddrinfo` calls.
+struct OffloadDnsFuture {
+    state: Arc<Mutex<OffloadDnsState>>,
+}
+
+impl Future for OffloadDnsFuture {
+    type Output = Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(res) = guard.result.take() {
+            return Poll::Ready(match res {
+                Ok(addrs) => {
+                    let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                    Ok(iter)
+                }
+                Err(err) => Err(Box::new(err) as Box<dyn std::error::Error + Send + Sync>),
+            });
+        }
+        guard.waker = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
 impl reqwest::dns::Resolve for PublicOnlyResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        Box::pin(async move {
-            let host = name.as_str().to_string();
-            if is_forbidden_hostname(&host) {
-                return Err(Box::new(std::io::Error::new(
+        let host = name.as_str().to_string();
+        if is_forbidden_hostname(&host) {
+            return Box::pin(async {
+                Err(Box::new(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
                     "refusing resolution of local/internal hostname",
                 ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            let addrs: Vec<SocketAddr> = (host.as_str(), 0)
-                .to_socket_addrs()
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .filter(|sa| is_public_ip(sa.ip()))
-                .collect();
-            if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "refusing connection to non-public IP address",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
-            Ok(iter)
-        })
+                    as Box<dyn std::error::Error + Send + Sync>)
+            });
+        }
+        let state = Arc::new(Mutex::new(OffloadDnsState {
+            result: None,
+            waker: None,
+        }));
+        let worker_state = Arc::clone(&state);
+        if let Err(err) = thread::Builder::new()
+            .name("pincer-dns".to_string())
+            .spawn(move || {
+                let res = (host.as_str(), 0).to_socket_addrs().and_then(|iter| {
+                    let addrs: Vec<SocketAddr> = iter.filter(|sa| is_public_ip(sa.ip())).collect();
+                    if addrs.is_empty() {
+                        Err(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "refusing connection to non-public IP address",
+                        ))
+                    } else {
+                        Ok(addrs)
+                    }
+                });
+                let waker = {
+                    let mut guard = worker_state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.result = Some(res);
+                    guard.waker.take()
+                };
+                if let Some(w) = waker {
+                    w.wake();
+                }
+            })
+        {
+            let mut guard = state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.result = Some(Err(err));
+        }
+        Box::pin(OffloadDnsFuture { state })
     }
 }
 
@@ -2072,7 +2226,7 @@ fn fetch_rss_stories(page: u32) -> anyhow::Result<Vec<Story>> {
             })
             .map(|(name, url)| {
                 scope.spawn(move || -> anyhow::Result<Vec<Story>> {
-                    let client = http_client()?;
+                    let client = untrusted_http_client()?;
                     let resp = client
                         .get(&url)
                         .header(
@@ -2166,12 +2320,21 @@ fn normalize_rss_xml(xml: &str) -> String {
             .is_some_and(|s| s.eq_ignore_ascii_case(b"link"))
             && matches!(tag_bytes.get(5), Some(b'>' | b' ' | b'\t' | b'\r' | b'\n'));
         if is_link_open {
-            let Some(gt) = tag_start.find('>') else {
+            let Some(rel) = tag_start[5..].find(['<', '>']) else {
                 // No closing '>' left in the document; append remainder in O(1)
                 // to avoid O(N^2) rescanning on malformed input.
                 out.push_str(tag_start);
                 break;
             };
+            let delim = 5 + rel;
+            if tag_bytes[delim] == b'<' {
+                // Unclosed `<link ...` followed by another `<`; jump straight
+                // to the next `<` in O(1) so repeated `<link ` cannot go O(N^2).
+                out.push_str(&tag_start[..delim]);
+                cursor = &tag_start[delim..];
+                continue;
+            }
+            let gt = delim;
             let open_tag = &tag_start[..=gt];
             let self_closing = open_tag.trim_end_matches('>').trim_end().ends_with('/');
             if !self_closing {
@@ -2325,7 +2488,7 @@ fn resolve_rss_url(raw: &str, base_url: &str) -> Option<String> {
     } else {
         trimmed.to_string()
     };
-    is_web_url(&resolved).then_some(resolved)
+    normalize_web_url(&resolved)
 }
 
 fn rss_story_id(tag: &str, link: &str, idx: usize) -> String {
@@ -2379,16 +2542,7 @@ fn get_json_with_retry<T: DeserializeOwned>(url: &str) -> anyhow::Result<T> {
     Err(last_error.unwrap_or_else(|| anyhow::anyhow!("request failed without error details")))
 }
 
-fn http_client() -> anyhow::Result<reqwest::blocking::Client> {
-    {
-        let guard = HTTP_CLIENT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(ref client) = *guard {
-            return Ok(client.clone());
-        }
-    }
-
+fn build_http_client(no_proxy: bool) -> anyhow::Result<reqwest::blocking::Client> {
     let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
@@ -2405,18 +2559,42 @@ fn http_client() -> anyhow::Result<reqwest::blocking::Client> {
         attempt.follow()
     });
 
-    let client = reqwest::blocking::Client::builder()
+    let cfg = runtime_config();
+    let mut builder = reqwest::blocking::Client::builder()
         .user_agent(USER_AGENT)
         .referer(false)
         .redirect(redirect_policy)
         .dns_resolver(Arc::new(PublicOnlyResolver))
-        .connect_timeout(Duration::from_millis(runtime_config().connect_timeout_ms))
-        .timeout(Duration::from_millis(runtime_config().request_timeout_ms))
-        .build()?;
+        .connect_timeout(Duration::from_millis(cfg.connect_timeout_ms))
+        .timeout(Duration::from_millis(cfg.request_timeout_ms));
+    if no_proxy {
+        // Untrusted article/image/RSS fetches must bypass system proxy env vars
+        // so HTTP_PROXY/HTTPS_PROXY cannot tunnel around `PublicOnlyResolver`.
+        builder = builder.no_proxy();
+    }
+    Ok(builder.build()?)
+}
 
+fn http_client() -> anyhow::Result<reqwest::blocking::Client> {
     let mut guard = HTTP_CLIENT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(ref client) = *guard {
+        return Ok(client.clone());
+    }
+    let client = build_http_client(false)?;
+    *guard = Some(client.clone());
+    Ok(client)
+}
+
+fn untrusted_http_client() -> anyhow::Result<reqwest::blocking::Client> {
+    let mut guard = UNTRUSTED_HTTP_CLIENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(ref client) = *guard {
+        return Ok(client.clone());
+    }
+    let client = build_http_client(true)?;
     *guard = Some(client.clone());
     Ok(client)
 }
@@ -3281,7 +3459,7 @@ mod tests {
         let links = super::extract_web_urls("See https://rust-lang.org/ and https://lobste.rs.");
         assert_eq!(links.len(), 2);
         assert_eq!(links[0].url, "https://rust-lang.org/");
-        assert_eq!(links[1].url, "https://lobste.rs");
+        assert_eq!(links[1].url, "https://lobste.rs/");
     }
 
     #[test]
@@ -3432,6 +3610,14 @@ mod tests {
         assert!(super::normalize_web_url("https://ex\tample.com").is_none());
         assert!(super::normalize_web_url("javascript:alert(1)").is_none());
         assert!(super::normalize_web_url("file:///etc/passwd").is_none());
+        // Reject userinfo credential/domain spoofing.
+        assert!(super::normalize_web_url("https://trusted.com@evil.example/").is_none());
+        assert!(super::normalize_web_url("https://user:pass@example.com/").is_none());
+        // Canonicalize Unicode IDN hostnames to ASCII Punycode.
+        assert_eq!(
+            super::normalize_web_url("https://bücher.example/post").as_deref(),
+            Some("https://xn--bcher-kva.example/post")
+        );
         assert_eq!(
             super::normalize_web_url("https://example.com/a").as_deref(),
             Some("https://example.com/a")
@@ -3445,11 +3631,25 @@ mod tests {
             "http://10.0.0.1/",
             "http://172.16.0.1/",
             "http://192.168.1.1/",
+            "http://192.0.0.1/",
+            "http://192.88.99.1/",
             "http://169.254.169.254/latest/meta-data/",
             "http://100.64.0.1/",
             "http://0.0.0.0/",
             "http://[::1]/",
+            "http://[::127.0.0.1]/",
             "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:0:127.0.0.1]/",
+            "http://[64:ff9b::169.254.169.254]/",
+            "http://[64:ff9b:1::1]/",
+            "http://[100::1]/",
+            "http://[2001::1]/",
+            "http://[2001:2::1]/",
+            "http://[2001:10::1]/",
+            "http://[2001:20::1]/",
+            "http://[2001:db8::1]/",
+            "http://[2002:7f00:1::]/",
+            "http://[3fff::1]/",
             "http://[fe80::1]/",
             "http://[fc00::1]/",
             "http://metadata.google.internal/",
@@ -3461,6 +3661,8 @@ mod tests {
         }
         assert!(super::validate_public_web_url("https://example.com/post").is_ok());
         assert!(super::validate_public_web_url("https://1.1.1.1/").is_ok());
+        assert!(super::validate_public_web_url("https://[2606:4700:4700::1111]/").is_ok());
+        assert!(super::validate_public_web_url("https://[2001:4860:4860::8888]/").is_ok());
     }
 
     #[test]
@@ -3470,9 +3672,17 @@ mod tests {
         assert_eq!(stories.len(), 1);
         assert_eq!(stories[0].url, "https://example.com/ok");
 
-        // Many unclosed `<link ` fragments must finish in linear time without panicking.
-        let unclosed = format!("<rss><channel>{}</channel></rss>", "<link ".repeat(2000));
-        let _ = super::parse_rss_or_atom_xml(&unclosed, "unclosed", "https://example.com/rss");
+        // Many unclosed `<link ` fragments (including with a trailing `>`) must
+        // finish in linear time without O(N^2) rescanning or panicking.
+        let started = std::time::Instant::now();
+        let unclosed = format!("{}>", "<link ".repeat(50_000));
+        let normalized = super::normalize_rss_xml(&unclosed);
+        assert_eq!(normalized.len(), unclosed.len());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "normalize_rss_xml took too long on adversarial input: {:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -3483,6 +3693,18 @@ mod tests {
             super::sanitize_single_line_text("line1\nline2\t\x1b[1mbold\x1b[0m"),
             "line1 line2 bold"
         );
+        // Unterminated CSI/OSC and ESC before newline must preserve subsequent lines;
+        // C1 ST (\u{009C}) must terminate OSC cleanly.
+        assert_eq!(super::sanitize_terminal_text("\x1b[31\nkeep"), "\nkeep");
+        assert_eq!(
+            super::sanitize_terminal_text("\x1b]0;unterminated\nkeep"),
+            "\nkeep"
+        );
+        assert_eq!(
+            super::sanitize_terminal_text("\x1b]0;title\u{009c}after"),
+            "after"
+        );
+        assert_eq!(super::sanitize_terminal_text("\x1b\nkeep"), "\nkeep");
     }
 
     #[test]
@@ -3490,6 +3712,8 @@ mod tests {
         let html = r#"<html><body><article>
             <p>Opening paragraph with plenty of readable content so readability keeps this section.</p>
             <p>[[PINCER_IMG:0]]</p>
+            <p>[[[PINCER_IMG:0]]</p>
+            <p>__PINCER_REAL_IMG_0__</p>
             <img src="https://example.com/real.png" alt="Real" width="400" height="300">
             <p>Closing paragraph explaining the diagram above in sufficient detail.</p>
         </article></body></html>"#;
@@ -3501,8 +3725,31 @@ mod tests {
             .count();
         assert_eq!(
             marker_count, 1,
-            "spoofed text marker must be neutralized while real img marker remains"
+            "spoofed text markers must be neutralized while real img marker remains"
         );
+
+        let plain = super::extract_plain_article_text(
+            "Plain article body with enough readable characters.\n[[PINCER_IMG:0]]\n[[[PINCER_IMG:0]]\nMore readable text.",
+        )
+        .unwrap();
+        assert!(
+            plain
+                .text
+                .lines()
+                .all(|l| super::parse_article_image_marker(l).is_none()),
+            "plain text articles must never contain active image markers"
+        );
+    }
+
+    #[test]
+    fn fallback_html_title_is_single_line_and_pdf_literal_string_is_bounded() {
+        let html = "<html><head><title>Line1\nLine2\x1b[31mRed</title></head><body><pre>Enough plain fallback text inside a pre tag so readability falls back cleanly.</pre></body></html>";
+        let art = extract_article_text(html, "https://example.com/pre").unwrap();
+        assert_eq!(art.title, "Line1 Line2Red");
+
+        let huge = format!("{})", "A".repeat(1024));
+        let (parsed, _) = super::parse_pdf_literal_string(huge.as_bytes(), 0, 64);
+        assert_eq!(parsed.len(), 64);
     }
 
     #[test]

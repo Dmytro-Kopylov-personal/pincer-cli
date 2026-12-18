@@ -38,8 +38,8 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --max)
-      if [[ $# -lt 2 ]]; then
-        echo "error: --max requires a number" >&2
+      if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+        echo "error: --max requires a non-negative integer" >&2
         exit 2
       fi
       max_iterations="$2"
@@ -74,8 +74,8 @@ run_review_pass() {
   echo "== Review iteration $iteration =="
   echo "-- Code checks"
   cargo fmt --all --check || return 1
-  cargo clippy --all-targets --all-features -- -D warnings || return 1
-  cargo test --quiet || return 1
+  cargo clippy --locked --all-targets --all-features -- -D warnings || return 1
+  cargo test --locked --quiet || return 1
 
   echo "-- Security checks"
   if has_cargo_audit; then
