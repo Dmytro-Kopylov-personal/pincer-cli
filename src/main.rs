@@ -1,8 +1,8 @@
 use anyhow::Result;
 use crossterm::{
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, KeyModifiers,
-        MouseButton, MouseEvent, MouseEventKind,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -19,11 +19,77 @@ use pincer_cli::state;
 use pincer_cli::ui;
 use ratatui::{backend::CrosstermBackend, layout::Size, Terminal};
 use ratatui_image::{picker::Picker, sliced::SlicedProtocol, Resize};
+use std::collections::HashSet;
 use std::io::{self, IsTerminal, Write};
+use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Mutex;
 use std::thread;
 use std::time::Duration;
 use std::time::Instant;
+
+const MAX_SEARCH_INPUT_CHARS: usize = 256;
+
+/// Original tmux pane `allow-passthrough` value captured before `ratatui-image`
+/// may toggle it, so `TerminalRestore` can restore pane isolation on exit.
+static SAVED_TMUX_PASSTHROUGH: Mutex<Option<Option<String>>> = Mutex::new(None);
+
+fn snapshot_tmux_passthrough_once() {
+    if std::env::var_os("TMUX").is_none() {
+        return;
+    }
+    let Ok(mut guard) = SAVED_TMUX_PASSTHROUGH.lock() else {
+        return;
+    };
+    if guard.is_some() {
+        return;
+    }
+    let current = Command::new("tmux")
+        .args(["show-options", "-p", "-v", "allow-passthrough"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    *guard = Some(current);
+}
+
+fn restore_tmux_passthrough() {
+    let saved = SAVED_TMUX_PASSTHROUGH
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take());
+    let Some(original) = saved else {
+        return;
+    };
+    match original {
+        Some(val) => {
+            let _ = Command::new("tmux")
+                .args(["set-option", "-p", "allow-passthrough", &val])
+                .output();
+        }
+        None => {
+            let _ = Command::new("tmux")
+                .args(["set-option", "-p", "-u", "allow-passthrough"])
+                .output();
+        }
+    }
+}
+
+/// Ensures raw mode is disabled if a pre-TUI `Picker::from_query_stdio()` probe
+/// fails or unwinds before `TerminalRestore` is constructed.
+struct RawModeProbeGuard {
+    active: bool,
+}
+
+impl Drop for RawModeProbeGuard {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = disable_raw_mode();
+        }
+    }
+}
 
 const ALL_FEEDS: [api::Feed; 4] = [
     api::Feed::Hottest,
@@ -85,7 +151,7 @@ struct GlobalSearchResult {
 struct PreviewCommentsResult {
     feed: api::Feed,
     short_id: String,
-    detail: api::StoryDetail,
+    detail: Option<api::StoryDetail>,
     is_full: bool,
 }
 
@@ -110,10 +176,12 @@ impl Drop for TerminalRestore {
         let _ = disable_raw_mode();
         let _ = execute!(
             io::stdout(),
+            DisableBracketedPaste,
             DisableMouseCapture,
             LeaveAlternateScreen,
             crossterm::cursor::Show
         );
+        restore_tmux_passthrough();
     }
 }
 
@@ -164,92 +232,105 @@ fn main() -> Result<()> {
     app.page = settings.startup_page;
 
     // Detect terminal graphics protocol only when images are enabled and stdio
-    // is a real TTY (avoids probing stdio or toggling tmux allow-passthrough
-    // unnecessarily when images are disabled). If the user starts with images
-    // disabled and toggles them on later, we probe lazily once inside `run()`.
+    // is a real TTY. When images are disabled we leave `app.picker` as `None`
+    // so `Picker::halfblocks()` never invokes `tmux set -p allow-passthrough on`.
     let picker_probed = settings.images && io::stdin().is_terminal() && io::stdout().is_terminal();
-    let picker = if picker_probed {
-        Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks())
-    } else {
-        Picker::halfblocks()
+    if picker_probed {
+        snapshot_tmux_passthrough_once();
+        let mut probe_guard = RawModeProbeGuard { active: true };
+        let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+        probe_guard.active = false;
+        let _ = disable_raw_mode();
+        app.set_image_picker(picker);
+    }
+
+    let result = {
+        enable_raw_mode()?;
+        let _terminal_restore = TerminalRestore;
+        let mut stdout = io::stdout();
+        execute!(
+            stdout,
+            EnterAlternateScreen,
+            EnableMouseCapture,
+            EnableBracketedPaste
+        )?;
+        let backend = CrosstermBackend::new(stdout);
+        let mut terminal = Terminal::new(backend)?;
+
+        let mut restored_selection: Option<usize> = None;
+        let mut restored_story: Option<String> = None;
+        let mut recent_story_keys: Vec<String> = Vec::new();
+        match state::load_state() {
+            Ok(Some(saved)) => {
+                if settings.restore_feed_page {
+                    app.feed = saved.feed;
+                    app.page = saved.page.clamp(1, 1_000);
+                }
+                restored_selection = Some(saved.selected);
+                restored_story = saved.selected_story;
+                app.hide_read = saved.hide_read;
+                recent_story_keys = saved.recent_story_keys;
+                recent_story_keys.truncate(10);
+                app.load_read_history(saved.read_stories);
+                app.load_bookmarks(saved.bookmarks);
+                if loaded_config
+                    .as_ref()
+                    .and_then(|c| c.ui.as_ref())
+                    .and_then(|u| u.density)
+                    .is_none()
+                    && std::env::var("PINCER_DENSITY").is_err()
+                {
+                    app.list_density = saved.list_density;
+                }
+                if loaded_config
+                    .as_ref()
+                    .and_then(|c| c.ui.as_ref())
+                    .and_then(|u| u.split_pane)
+                    .is_none()
+                    && std::env::var("PINCER_SPLIT_PANE").is_err()
+                {
+                    app.split_pane = saved.split_pane;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                app.status = format!(
+                    "State load warning: {}",
+                    api::sanitize_single_line_text(&e.to_string())
+                );
+            }
+        }
+        // Preload recently viewed comments from disk.
+        for key in &recent_story_keys {
+            let Some((feed, short_id)) = parse_story_key(key) else {
+                continue;
+            };
+            if let Some(detail) = cache::load_comments_from_disk(feed, short_id) {
+                app.cache_story_detail(feed, short_id.to_string(), detail);
+            }
+        }
+        app.recent_story_keys = recent_story_keys;
+        let (comments_tx, comments_rx) = mpsc::channel::<CommentsLoadResult>();
+        run(
+            &mut terminal,
+            &mut app,
+            keymap,
+            &comments_tx,
+            &comments_rx,
+            RestoredState {
+                selection: restored_selection,
+                story: restored_story,
+            },
+            settings,
+        )
     };
-    app.set_image_picker(picker);
-
-    enable_raw_mode()?;
-    let _terminal_restore = TerminalRestore;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-
-    let mut restored_selection: Option<usize> = None;
-    let mut restored_story: Option<String> = None;
-    let mut recent_story_keys: Vec<String> = Vec::new();
-    match state::load_state() {
-        Ok(Some(saved)) => {
-            if settings.restore_feed_page {
-                app.feed = saved.feed;
-                app.page = saved.page.max(1);
-            }
-            restored_selection = Some(saved.selected);
-            restored_story = saved.selected_story;
-            app.hide_read = saved.hide_read;
-            recent_story_keys = saved.recent_story_keys;
-            recent_story_keys.truncate(10);
-            app.load_read_history(saved.read_stories);
-            app.load_bookmarks(saved.bookmarks);
-            if loaded_config
-                .as_ref()
-                .and_then(|c| c.ui.as_ref())
-                .and_then(|u| u.density)
-                .is_none()
-                && std::env::var("PINCER_DENSITY").is_err()
-            {
-                app.list_density = saved.list_density;
-            }
-            if loaded_config
-                .as_ref()
-                .and_then(|c| c.ui.as_ref())
-                .and_then(|u| u.split_pane)
-                .is_none()
-                && std::env::var("PINCER_SPLIT_PANE").is_err()
-            {
-                app.split_pane = saved.split_pane;
-            }
-        }
-        Ok(None) => {}
-        Err(e) => {
-            app.status = format!(
-                "State load warning: {}",
-                api::sanitize_single_line_text(&e.to_string())
-            );
-        }
-    }
-    // Preload recently viewed comments from disk.
-    for key in &recent_story_keys {
-        let Some((feed, short_id)) = parse_story_key(key) else {
-            continue;
-        };
-        if let Some(detail) = cache::load_comments_from_disk(feed, short_id) {
-            app.cache_story_detail(feed, short_id.to_string(), detail);
-        }
-    }
-    app.recent_story_keys = recent_story_keys;
-    let (comments_tx, comments_rx) = mpsc::channel::<CommentsLoadResult>();
-    let result = run(
-        &mut terminal,
-        &mut app,
-        keymap,
-        &comments_tx,
-        &comments_rx,
-        RestoredState {
-            selection: restored_selection,
-            story: restored_story,
-        },
-        settings,
-    );
+    // `_terminal_restore` has already left the alternate screen and disabled
+    // raw mode before any shutdown warning is written to stderr.
     if let Err(e) = persist_state(&app) {
-        eprintln!("Failed to save state: {e}");
+        eprintln!(
+            "Failed to save state: {}",
+            api::sanitize_single_line_text(&e.to_string())
+        );
     }
 
     result
@@ -258,11 +339,20 @@ fn main() -> Result<()> {
 fn probe_image_picker_live(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> Option<Picker> {
-    let _ = execute!(terminal.backend_mut(), DisableMouseCapture);
+    snapshot_tmux_passthrough_once();
+    let _ = execute!(
+        terminal.backend_mut(),
+        DisableBracketedPaste,
+        DisableMouseCapture
+    );
     let _ = disable_raw_mode();
     let picker = Picker::from_query_stdio().ok();
     let _ = enable_raw_mode();
-    let _ = execute!(terminal.backend_mut(), EnableMouseCapture);
+    let _ = execute!(
+        terminal.backend_mut(),
+        EnableMouseCapture,
+        EnableBracketedPaste
+    );
     let _ = terminal.clear();
     picker
 }
@@ -334,7 +424,8 @@ fn run(
     let mut state_dirty = false;
     let mut preview_last_key: Option<String> = None;
     let mut preview_settled_at = Instant::now();
-    let mut preview_requested_key: Option<String> = None;
+    let mut preview_in_flight: HashSet<String> = HashSet::new();
+    let mut tab_refresh_in_flight: HashSet<api::Feed> = HashSet::new();
 
     loop {
         app.tick_frame();
@@ -377,26 +468,28 @@ fn run(
         if last_tab_top_refresh.elapsed() > Duration::from_secs(30) && !app.stories_loading {
             last_tab_top_refresh = Instant::now();
             for feed in ALL_FEEDS {
-                if feed == app.feed {
+                if feed == app.feed || tab_refresh_in_flight.contains(&feed) {
                     continue;
                 }
                 let stale = app.cached_stories(feed, 1).is_none_or(|c| !c.is_fresh());
                 if stale {
+                    tab_refresh_in_flight.insert(feed);
                     let sender = prefetch_tx.clone();
-                    thread::spawn(move || match fetch_stories_with_fallback(feed, 1) {
-                        (_, _, Ok(stories)) if !stories.is_empty() => {
-                            let _ = sender.send(StoriesPrefetchResult {
-                                feed,
-                                page: 1,
-                                stories,
-                            });
-                        }
-                        _ => {}
+                    thread::spawn(move || {
+                        let stories = match fetch_stories_with_fallback(feed, 1) {
+                            (_, _, Ok(stories)) => stories,
+                            _ => Vec::new(),
+                        };
+                        let _ = sender.send(StoriesPrefetchResult {
+                            feed,
+                            page: 1,
+                            stories,
+                        });
                     });
                 }
             }
         }
-        apply_prefetch_results(app, &prefetch_rx);
+        apply_prefetch_results(app, &prefetch_rx, &mut tab_refresh_in_flight);
         // Auto-preload: chain pages in infinite mode without waiting for scroll.
         if app.should_preload_next_page(settings.prefetch_max_pages) {
             app.page = app.page.saturating_add(1);
@@ -424,7 +517,10 @@ fn run(
             last_autosave = Instant::now();
             state_dirty = false;
             if let Err(error) = persist_state(app) {
-                app.status = format!("State save warning: {error}");
+                app.status = format!(
+                    "State save warning: {}",
+                    api::sanitize_single_line_text(&error.to_string())
+                );
                 app.mark_needs_redraw();
             }
         }
@@ -432,7 +528,7 @@ fn run(
         apply_article_load_results(app, &article_rx, &image_tx);
         apply_article_image_results(app, &image_rx);
         apply_global_search_results(app, &search_rx);
-        apply_preview_results(app, &preview_rx);
+        apply_preview_results(app, &preview_rx, &mut preview_in_flight);
 
         // Debounced live preview fetch for split-pane mode (~300ms dwell).
         if app.split_pane && matches!(app.current_view(), View::List) {
@@ -449,24 +545,23 @@ fn run(
                         .cached_preview_detail(story.feed, &story.short_id)
                         .is_none()
                     && app.cached_article(story.feed, &story.short_id).is_none()
-                    && preview_requested_key.as_deref() != Some(key.as_str())
+                    && !preview_in_flight.contains(&key)
+                    && preview_in_flight.len() < 4
                     && preview_settled_at.elapsed() >= Duration::from_millis(300);
                 if needs_fetch {
-                    preview_requested_key = Some(key);
+                    preview_in_flight.insert(key);
                     let sender = preview_tx.clone();
                     let feed = story.feed;
                     let short_id = story.short_id.clone();
                     thread::spawn(move || {
                         let is_full = matches!(feed.source(), Some(api::Source::Lobsters));
-                        let res = api::fetch_story_detail_preview(feed, &short_id, 6);
-                        if let Ok(detail) = res {
-                            let _ = sender.send(PreviewCommentsResult {
-                                feed,
-                                short_id,
-                                detail,
-                                is_full,
-                            });
-                        }
+                        let detail = api::fetch_story_detail_preview(feed, &short_id, 6).ok();
+                        let _ = sender.send(PreviewCommentsResult {
+                            feed,
+                            short_id,
+                            detail,
+                            is_full,
+                        });
                     });
                 }
             }
@@ -592,6 +687,22 @@ fn run(
                             true,
                             settings.prefetch_max_pages,
                         );
+                    }
+                }
+                Event::Paste(text) => {
+                    if app.is_search_mode() {
+                        let cleaned = api::sanitize_single_line_text(&text);
+                        let current_chars = app.search_input.chars().count();
+                        let remaining = MAX_SEARCH_INPUT_CHARS.saturating_sub(current_chars);
+                        if remaining > 0 && !cleaned.is_empty() {
+                            app.search_input.extend(cleaned.chars().take(remaining));
+                            if !app.is_global_search_input()
+                                && matches!(app.current_view(), View::List)
+                            {
+                                app.sync_live_list_search();
+                            }
+                            app.mark_needs_redraw();
+                        }
                     }
                 }
                 Event::Resize(_, _) => {
@@ -739,7 +850,8 @@ fn handle_key(
             }
             _ if matches!(code, KeyCode::Char(_)) => {
                 if let KeyCode::Char(ch) = code {
-                    if !ch.is_control()
+                    if app.search_input.chars().count() < MAX_SEARCH_INPUT_CHARS
+                        && !ch.is_control()
                         && !('\u{0080}'..='\u{009f}').contains(&ch)
                         && (ch == ' ' || !api::sanitize_terminal_text(&ch.to_string()).is_empty())
                     {
@@ -1108,6 +1220,9 @@ fn handle_key(
 }
 
 fn apply_comments_load_results(app: &mut App, comments_rx: &Receiver<CommentsLoadResult>) {
+    // Coalesce queued partial snapshots so the UI only applies the newest
+    // partial state per tick instead of re-wrapping hundreds of stale snapshots.
+    let mut latest_partial: Option<(api::Feed, String, api::StoryDetail, u128)> = None;
     loop {
         match comments_rx.try_recv() {
             Ok(loaded) => {
@@ -1129,14 +1244,10 @@ fn apply_comments_load_results(app: &mut App, comments_rx: &Receiver<CommentsLoa
                         app.cache_story_detail(feed, short_id, detail);
                     }
                     (true, CommentsLoadStage::Partial, Ok(detail)) => {
-                        let comments_len = detail.comments.len();
-                        app.load_comments_partial(feed, &short_id, detail);
-                        app.status = format!(
-                            "{} comments loaded in {}ms (loading more...)",
-                            comments_len, elapsed_ms
-                        );
+                        latest_partial = Some((feed, short_id, detail, elapsed_ms));
                     }
                     (true, CommentsLoadStage::Final, Ok(detail)) => {
+                        latest_partial = None;
                         let comments_len = detail.comments.len();
                         cache::save_comments_to_disk_bg(feed, short_id.clone(), &detail);
                         app.cache_story_detail(feed, short_id.clone(), detail.clone());
@@ -1147,6 +1258,7 @@ fn apply_comments_load_results(app: &mut App, comments_rx: &Receiver<CommentsLoa
                             format!("{} comments loaded in {}ms", comments_len, elapsed_ms);
                     }
                     (true, CommentsLoadStage::Final, Err(error_message)) => {
+                        latest_partial = None;
                         app.clear_comments_loading();
                         app.status = format!(
                             "Error fetching comments: {}",
@@ -1159,6 +1271,14 @@ fn apply_comments_load_results(app: &mut App, comments_rx: &Receiver<CommentsLoa
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => break,
         }
+    }
+    if let Some((feed, short_id, detail, elapsed_ms)) = latest_partial {
+        let comments_len = detail.comments.len();
+        app.load_comments_partial(feed, &short_id, detail);
+        app.status = format!(
+            "{} comments loaded in {}ms (loading more...)",
+            comments_len, elapsed_ms
+        );
     }
 }
 
@@ -1282,7 +1402,7 @@ fn refresh_stories(
             let total = results.len();
             let mut had_data = false;
             for (i, result) in results.into_iter().enumerate() {
-                let page = start_page + i as u32;
+                let page = start_page.saturating_add(i as u32);
                 let is_last = i + 1 == total;
                 match result {
                     Ok(stories) => {
@@ -1453,7 +1573,7 @@ fn ensure_feed_prefetch(
                     }
                     let _ = sender.send(StoriesPrefetchResult {
                         feed,
-                        page: start_page + i as u32,
+                        page: start_page.saturating_add(i as u32),
                         stories,
                     });
                 }
@@ -1463,10 +1583,20 @@ fn ensure_feed_prefetch(
     });
 }
 
-fn apply_prefetch_results(app: &mut App, prefetch_rx: &Receiver<StoriesPrefetchResult>) {
+fn apply_prefetch_results(
+    app: &mut App,
+    prefetch_rx: &Receiver<StoriesPrefetchResult>,
+    tab_refresh_in_flight: &mut HashSet<api::Feed>,
+) {
     loop {
         match prefetch_rx.try_recv() {
             Ok(prefetched) => {
+                if prefetched.page == 1 {
+                    tab_refresh_in_flight.remove(&prefetched.feed);
+                }
+                if prefetched.stories.is_empty() {
+                    continue;
+                }
                 app.cache_stories(prefetched.feed, prefetched.page, &prefetched.stories);
                 cache::save_stories_to_disk_bg(
                     prefetched.feed,
@@ -1643,7 +1773,7 @@ fn start_article_image_fetches(app: &mut App, image_tx: &Sender<ArticleImageLoad
     let Some(short_id) = app.article_story_short_id.clone() else {
         return;
     };
-    let picker = app.picker.clone();
+    let picker = app.ensure_image_picker();
     let total = app.article_images.len();
     for idx in 0..total {
         let is_pending = matches!(
@@ -2201,14 +2331,22 @@ fn apply_global_search_results(app: &mut App, search_rx: &Receiver<GlobalSearchR
     }
 }
 
-fn apply_preview_results(app: &mut App, preview_rx: &Receiver<PreviewCommentsResult>) {
+fn apply_preview_results(
+    app: &mut App,
+    preview_rx: &Receiver<PreviewCommentsResult>,
+    preview_in_flight: &mut HashSet<String>,
+) {
     while let Ok(loaded) = preview_rx.try_recv() {
-        if loaded.is_full {
-            app.cache_story_detail(loaded.feed, loaded.short_id, loaded.detail);
-        } else {
-            app.cache_preview_detail(loaded.feed, loaded.short_id, loaded.detail);
+        let key = api::story_key(loaded.feed, &loaded.short_id);
+        preview_in_flight.remove(&key);
+        if let Some(detail) = loaded.detail {
+            if loaded.is_full {
+                app.cache_story_detail(loaded.feed, loaded.short_id, detail);
+            } else {
+                app.cache_preview_detail(loaded.feed, loaded.short_id, detail);
+            }
+            app.mark_needs_redraw();
         }
-        app.mark_needs_redraw();
     }
 }
 

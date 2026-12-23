@@ -1,18 +1,21 @@
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
+use image::ImageDecoder;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashSet;
 use std::future::Future;
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::{Command, Stdio};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use unicode_width::UnicodeWidthChar;
 
 const USER_AGENT: &str =
     "pincer-cli (terminal news client; https://github.com/Dmytro-Kopylov-personal/pincer-cli)";
@@ -25,8 +28,26 @@ const MAX_ARTICLE_PDF_BYTES: usize = 15 * 1024 * 1024;
 const MAX_PDF_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of PDF content streams inspected by the pure-Rust fallback.
 const MAX_PDF_STREAMS: usize = 2_048;
+/// Cumulative inflated-byte budget across all streams in the pure-Rust PDF fallback.
+const MAX_PDF_TOTAL_INFLATED_BYTES: usize = 32 * 1024 * 1024;
+/// Wall-clock deadline for the pure-Rust PDF fallback extractor.
+const PDF_FALLBACK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Timeout for the external `pdftotext` helper subprocess.
 const PDFTOTEXT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum number of custom RSS feeds accepted from user config.
+pub const MAX_CUSTOM_RSS_FEEDS: usize = 40;
+/// Maximum concurrent RSS feed fetches.
+const MAX_RSS_CONCURRENCY: usize = 6;
+/// Maximum per-item RSS/Atom description length before plain-text conversion.
+const MAX_RSS_DESC_BYTES: usize = 64 * 1024;
+/// Maximum consecutive zero-width combining marks kept per base glyph.
+const MAX_COMBINING_MARKS_PER_GLYPH: usize = 4;
+/// Maximum total HN items fetched per comment thread (caps dead/deleted walks).
+const MAX_HN_FETCHED_ITEMS: usize = 8_000;
+/// Fixed-size worker pool for offloaded blocking DNS lookups.
+const DNS_POOL_WORKERS: usize = 8;
+/// Maximum queued DNS lookup jobs before failing fast.
+const DNS_POOL_QUEUE_CAPACITY: usize = 64;
 /// Upper bound for a single article image download.
 const MAX_ARTICLE_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 /// Maximum decoded image dimensions accepted before decoding pixel buffers.
@@ -66,7 +87,8 @@ pub struct RssFeedSource {
     pub url: String,
 }
 
-pub fn set_custom_rss_feeds(feeds: Vec<RssFeedSource>) {
+pub fn set_custom_rss_feeds(mut feeds: Vec<RssFeedSource>) {
+    feeds.truncate(MAX_CUSTOM_RSS_FEEDS);
     if let Ok(mut guard) = CUSTOM_RSS_FEEDS.lock() {
         *guard = feeds;
     }
@@ -499,24 +521,34 @@ fn validate_raw_article_bytes(bytes: &[u8]) -> anyhow::Result<()> {
 fn is_unsafe_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{061C}'
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'
+            | '\u{1160}'
+            | '\u{180E}'
             | '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2028}'..='\u{202E}'
+            | '\u{2060}'..='\u{2069}'
+            | '\u{3164}'
             | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E007F}'
     )
 }
 
 /// Strips full ANSI CSI/OSC/ESC sequences, ASCII/C1 control characters, and
 /// Unicode Bidi override / zero-width spoofing characters while preserving
-/// newlines and tabs in multiline mode.
+/// newlines and tabs in multiline mode and capping combining-mark runs.
 #[must_use]
 pub fn sanitize_terminal_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
+    let mut combining_run = 0usize;
     while let Some(ch) = chars.next() {
         if ch == '\x1b' {
+            combining_run = 0;
             match chars.peek().copied() {
                 // CSI sequence: ESC [ ... <final byte 0x40..=0x7E>
                 Some('[') => {
@@ -557,11 +589,20 @@ pub fn sanitize_terminal_text(text: &str) -> String {
             continue;
         }
         if ch == '\n' || ch == '\t' {
+            combining_run = 0;
             out.push(ch);
             continue;
         }
         if ch.is_control() || ('\u{0080}'..='\u{009f}').contains(&ch) || is_unsafe_format_char(ch) {
             continue;
+        }
+        if ch.width() == Some(0) {
+            combining_run += 1;
+            if combining_run > MAX_COMBINING_MARKS_PER_GLYPH {
+                continue;
+            }
+        } else {
+            combining_run = 0;
         }
         out.push(ch);
     }
@@ -570,10 +611,11 @@ pub fn sanitize_terminal_text(text: &str) -> String {
 
 /// Sanitizes untrusted text intended for single-line UI fields (titles,
 /// usernames, tags, status/error bars) by stripping ANSI/CSI/OSC sequences,
-/// controls, Bidi overrides, and collapsing newlines/tabs into spaces.
+/// controls, Bidi overrides, and collapsing newlines/tabs/separators into spaces.
 #[must_use]
 pub fn sanitize_single_line_text(text: &str) -> String {
-    sanitize_terminal_text(text)
+    let normalized = text.replace(['\u{2028}', '\u{2029}'], " ");
+    sanitize_terminal_text(&normalized)
         .chars()
         .map(|ch| {
             if matches!(ch, '\n' | '\r' | '\t') {
@@ -625,6 +667,10 @@ pub(crate) fn sanitize_story_detail(detail: &mut StoryDetail) {
             normalize_web_url(&cleaned).unwrap_or_default()
         }
     };
+    detail
+        .comments
+        .retain(|c| c.short_id.is_empty() || is_valid_short_id(&c.short_id));
+    detail.comments.truncate(MAX_HN_COMMENTS);
     for c in &mut detail.comments {
         c.commenting_user = sanitize_single_line_text(&c.commenting_user);
         c.comment_plain = sanitize_terminal_text(&c.comment_plain);
@@ -701,9 +747,15 @@ pub fn extract_pdf_text(bytes: &[u8], url: &str) -> anyhow::Result<ArticleText> 
         anyhow::bail!("not a valid PDF document");
     }
 
-    let raw_text = extract_pdf_via_pdftotext(bytes)
-        .filter(|s| s.chars().count() >= MIN_ARTICLE_TEXT_CHARS)
-        .unwrap_or_else(|| extract_pdf_pure_rust(bytes));
+    let raw_text = match extract_pdf_via_pdftotext(bytes) {
+        PdftotextOutcome::Extracted(s) if s.chars().count() >= MIN_ARTICLE_TEXT_CHARS => s,
+        PdftotextOutcome::TimedOut => {
+            anyhow::bail!("PDF text extraction timed out (press o for browser)");
+        }
+        PdftotextOutcome::Extracted(_) | PdftotextOutcome::UnavailableOrFailed => {
+            extract_pdf_pure_rust(bytes)
+        }
+    };
 
     let cleaned = normalize_pdf_text(&raw_text);
     if cleaned.chars().count() < MIN_ARTICLE_TEXT_CHARS {
@@ -730,18 +782,87 @@ pub fn extract_pdf_text(bytes: &[u8], url: &str) -> anyhow::Result<ArticleText> 
     })
 }
 
-fn extract_pdf_via_pdftotext(bytes: &[u8]) -> Option<String> {
-    let mut child = Command::new("pdftotext")
-        .args(["-layout", "-nopgbrk", "-", "-"])
+enum PdftotextOutcome {
+    Extracted(String),
+    TimedOut,
+    UnavailableOrFailed,
+}
+
+/// Resolves `pdftotext` only from trusted, non-world-writable absolute system
+/// directories rather than searching an untrusted `$PATH`.
+fn resolve_trusted_pdftotext() -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        const TRUSTED_PATHS: &[&str] = &[
+            "/usr/bin/pdftotext",
+            "/usr/local/bin/pdftotext",
+            "/opt/homebrew/bin/pdftotext",
+            "/opt/local/bin/pdftotext",
+            "/run/current-system/sw/bin/pdftotext",
+        ];
+        for candidate in TRUSTED_PATHS {
+            let path = PathBuf::from(candidate);
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let mode = meta.permissions().mode();
+                if meta.is_file() && (mode & 0o111) != 0 && (mode & 0o002) == 0 {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn terminate_child_process(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            // Child runs in its own process group (`process_group(0)`), so
+            // killing `-pid` reaps any grandchild processes as well.
+            // SAFETY: `libc::kill` with a negative process group ID and
+            // `SIGKILL` is a standard POSIX syscall on an owned child group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn extract_pdf_via_pdftotext(bytes: &[u8]) -> PdftotextOutcome {
+    let Some(bin) = resolve_trusted_pdftotext() else {
+        return PdftotextOutcome::UnavailableOrFailed;
+    };
+    let mut cmd = Command::new(bin);
+    cmd.args(["-layout", "-nopgbrk", "-", "-"])
+        .env_clear()
+        .env("LC_ALL", "C.UTF-8")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return PdftotextOutcome::UnavailableOrFailed;
+    };
     let stdin = child.stdin.take();
-    let stdout = child.stdout.take()?;
+    let Some(stdout) = child.stdout.take() else {
+        terminate_child_process(&mut child);
+        return PdftotextOutcome::UnavailableOrFailed;
+    };
 
     let mut out_bytes = Vec::new();
+    let mut timed_out = false;
     let failed = thread::scope(|scope| {
         let writer = scope.spawn(move || {
             if let Some(mut stdin) = stdin {
@@ -767,15 +888,14 @@ fn extract_pdf_via_pdftotext(bytes: &[u8]) -> Option<String> {
                 }
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        timed_out = true;
+                        terminate_child_process(&mut child);
                         break;
                     }
                     thread::sleep(Duration::from_millis(25));
                 }
                 Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    terminate_child_process(&mut child);
                     break;
                 }
             }
@@ -785,8 +905,11 @@ fn extract_pdf_via_pdftotext(bytes: &[u8]) -> Option<String> {
         true
     });
 
+    if timed_out {
+        return PdftotextOutcome::TimedOut;
+    }
     if failed || out_bytes.is_empty() {
-        return None;
+        return PdftotextOutcome::UnavailableOrFailed;
     }
     if out_bytes.len() > MAX_PDF_TEXT_BYTES {
         let mut cut = MAX_PDF_TEXT_BYTES;
@@ -796,7 +919,7 @@ fn extract_pdf_via_pdftotext(bytes: &[u8]) -> Option<String> {
         }
         out_bytes.truncate(cut);
     }
-    Some(String::from_utf8_lossy(&out_bytes).into_owned())
+    PdftotextOutcome::Extracted(String::from_utf8_lossy(&out_bytes).into_owned())
 }
 
 /// Lightweight pure-Rust fallback PDF text extractor: scans content streams
@@ -806,7 +929,14 @@ fn extract_pdf_pure_rust(bytes: &[u8]) -> String {
     let mut out = String::new();
     let mut pos = 0usize;
     let mut streams_seen = 0usize;
-    while pos < bytes.len() && out.len() < MAX_PDF_TEXT_BYTES && streams_seen < MAX_PDF_STREAMS {
+    let mut total_inflated = 0usize;
+    let deadline = Instant::now() + PDF_FALLBACK_TIMEOUT;
+    while pos < bytes.len()
+        && out.len() < MAX_PDF_TEXT_BYTES
+        && streams_seen < MAX_PDF_STREAMS
+        && total_inflated < MAX_PDF_TOTAL_INFLATED_BYTES
+        && Instant::now() < deadline
+    {
         let Some(rel_start) = find_subslice(&bytes[pos..], b"stream") else {
             break;
         };
@@ -827,8 +957,11 @@ fn extract_pdf_pure_rust(bytes: &[u8]) -> String {
         pos = data_start + rel_end + 9;
         streams_seen += 1;
 
+        let remaining_budget = MAX_PDF_TOTAL_INFLATED_BYTES.saturating_sub(total_inflated);
         let decoded_buf;
-        let content: &[u8] = if let Some(inflated) = try_inflate_pdf_stream(stream_slice) {
+        let (inflated_opt, inflated_bytes) = try_inflate_pdf_stream(stream_slice, remaining_budget);
+        total_inflated = total_inflated.saturating_add(inflated_bytes);
+        let content: &[u8] = if let Some(inflated) = inflated_opt {
             decoded_buf = inflated;
             &decoded_buf
         } else {
@@ -839,7 +972,7 @@ fn extract_pdf_pure_rust(bytes: &[u8]) -> String {
             extract_text_operators(content, &mut out);
         }
     }
-    if out.is_empty() && find_subslice(bytes, b"BT").is_some() {
+    if out.is_empty() && Instant::now() < deadline && find_subslice(bytes, b"BT").is_some() {
         extract_text_operators(bytes, &mut out);
     }
     out
@@ -852,27 +985,36 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn try_inflate_pdf_stream(raw: &[u8]) -> Option<Vec<u8>> {
-    const MAX_STREAM_OUT: u64 = 4 * 1024 * 1024;
+fn try_inflate_pdf_stream(raw: &[u8], remaining_budget: usize) -> (Option<Vec<u8>>, usize) {
+    const MAX_STREAM_OUT: usize = 4 * 1024 * 1024;
+    let cap = MAX_STREAM_OUT.min(remaining_budget) as u64;
+    if cap == 0 {
+        return (None, 0);
+    }
     let mut out = Vec::new();
-    if ZlibDecoder::new(raw)
-        .take(MAX_STREAM_OUT)
+    let zlib_ok = ZlibDecoder::new(raw)
+        .take(cap)
         .read_to_end(&mut out)
-        .is_ok()
-        && !out.is_empty()
-    {
-        return Some(out);
+        .is_ok();
+    let zlib_bytes = out.len();
+    if zlib_ok && !out.is_empty() {
+        return (Some(out), zlib_bytes);
+    }
+    // Avoid double-decompression work when ZlibDecoder already produced output
+    // before failing on a corrupted/truncated stream.
+    if zlib_bytes > 0 {
+        return (None, zlib_bytes);
     }
     out.clear();
-    if DeflateDecoder::new(raw)
-        .take(MAX_STREAM_OUT)
+    let deflate_ok = DeflateDecoder::new(raw)
+        .take(cap)
         .read_to_end(&mut out)
-        .is_ok()
-        && !out.is_empty()
-    {
-        return Some(out);
+        .is_ok();
+    let deflate_bytes = out.len();
+    if deflate_ok && !out.is_empty() {
+        return (Some(out), deflate_bytes);
     }
-    None
+    (None, deflate_bytes)
 }
 
 fn extract_text_operators(content: &[u8], out: &mut String) {
@@ -1193,33 +1335,36 @@ pub fn fetch_article_image(url: &str) -> anyhow::Result<image::DynamicImage> {
 /// Decodes raster image bytes with strict pre-decode dimension and memory
 /// allocation limits, rejecting tiny icons and decompression bombs.
 pub fn decode_bounded_image(bytes: &[u8]) -> anyhow::Result<image::DynamicImage> {
-    let dim_reader = image::ImageReader::new(Cursor::new(bytes))
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
+
+    // Apply strict dimension & allocation limits BEFORE reading headers so
+    // PNG ancillary chunks (e.g. iCCP) cannot decompress up to the 512 MiB default.
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| anyhow::anyhow!("image format detection failed: {err}"))?;
-    let (w, h) = dim_reader
-        .into_dimensions()
-        .map_err(|err| anyhow::anyhow!("image header decode failed: {err}"))?;
+    reader.limits(limits);
+    let decoder = reader.into_decoder().map_err(|err| match err {
+        image::ImageError::Limits(_) => {
+            anyhow::anyhow!("image dimensions too large or exceed memory limits: {err}")
+        }
+        other => anyhow::anyhow!("image header decode failed: {other}"),
+    })?;
+    let (w, h) = decoder.dimensions();
     if w < 16 || h < 16 {
         anyhow::bail!("ignoring tiny icon ({w}x{h})");
     }
     if w > MAX_IMAGE_DIMENSION
         || h > MAX_IMAGE_DIMENSION
         || u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) > MAX_IMAGE_RGBA_BYTES
+        || decoder.total_bytes() > MAX_IMAGE_DECODE_ALLOC
     {
         anyhow::bail!("image dimensions too large ({w}x{h})");
     }
 
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
-    limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
-    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC);
-
-    let mut reader = image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|err| anyhow::anyhow!("image format detection failed: {err}"))?;
-    reader.limits(limits);
-    let decoded = reader
-        .decode()
+    let decoded = image::DynamicImage::from_decoder(decoder)
         .map_err(|err| anyhow::anyhow!("image decode failed: {err}"))?;
     let resized =
         if decoded.width() > MAX_RETAINED_IMAGE_DIM || decoded.height() > MAX_RETAINED_IMAGE_DIM {
@@ -1276,7 +1421,7 @@ fn count_non_marker_chars(text: &str) -> usize {
 /// (e.g. minimalist blogs, `<pre>` posts, RFCs, or non-standard layouts).
 fn extract_fallback_html_text(html: &str, url: &str) -> Option<ArticleText> {
     let doc = dom_smoothie::dom_query::Document::from(html);
-    let title = sanitize_single_line_text(&doc.select("title").text());
+    let title = sanitize_single_line_text(&doc.select("title").first().text());
     doc.select("script, style, noscript, template, svg, iframe, nav, footer, aside, form")
         .remove();
     let container_html = [
@@ -1289,7 +1434,9 @@ fn extract_fallback_html_text(html: &str, url: &str) -> Option<ArticleText> {
     ]
     .into_iter()
     .find_map(|sel| {
-        let found = doc.select(sel);
+        // Use `.first()` so nested matching containers never trigger O(k*N)
+        // overlapping subtree concatenation in `formatted_text()`.
+        let found = doc.select(sel).first();
         if found.length() > 0 {
             let text = found.formatted_text();
             if text.trim().chars().count() >= MIN_ARTICLE_TEXT_CHARS {
@@ -1331,26 +1478,39 @@ pub fn extract_article_text(html: &str, url: &str) -> anyhow::Result<ArticleText
         ..Default::default()
     };
     if let Ok(mut readability) = dom_smoothie::Readability::new(html, Some(url), Some(config)) {
-        if let Ok(article) = readability.parse() {
-            let title = sanitize_single_line_text(&article.title);
-            let (raw_text, images, links) = extract_images_and_marked_text(
-                &article.content,
-                &article.text_content,
-                article.image.as_deref(),
-                url,
-            );
-            if looks_like_binary_text(&raw_text) {
-                anyhow::bail!("binary content cannot be previewed in the terminal");
+        match readability.parse() {
+            Ok(article) => {
+                let title = sanitize_single_line_text(&article.title);
+                let (raw_text, images, links) = extract_images_and_marked_text(
+                    &article.content,
+                    &article.text_content,
+                    article.image.as_deref(),
+                    url,
+                );
+                if looks_like_binary_text(&raw_text) {
+                    anyhow::bail!("binary content cannot be previewed in the terminal");
+                }
+                let text = strip_duplicate_leading_title(&title, raw_text);
+                if count_non_marker_chars(&text) >= MIN_ARTICLE_TEXT_CHARS {
+                    return Ok(ArticleText {
+                        title,
+                        text,
+                        images,
+                        links,
+                    });
+                }
             }
-            let text = strip_duplicate_leading_title(&title, raw_text);
-            if count_non_marker_chars(&text) >= MIN_ARTICLE_TEXT_CHARS {
-                return Ok(ArticleText {
-                    title,
-                    text,
-                    images,
-                    links,
-                });
+            Err(err)
+                if err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("too many elements") =>
+            {
+                anyhow::bail!(
+                    "article page is too complex to preview in the terminal (press o for browser)"
+                );
             }
+            Err(_) => {}
         }
     }
     if let Some(fallback) = extract_fallback_html_text(html, url) {
@@ -1450,8 +1610,14 @@ fn fetch_article_payload_with_retry(
 
                         match read_response_bytes(ok, max_bytes, true, too_large) {
                             Ok(bytes) => {
-                                if is_pdf_magic(&bytes) {
+                                let allow_pdf = kind == ArticleContentKind::Pdf
+                                    || pdf_hint
+                                    || content_type.is_none();
+                                if allow_pdf && is_pdf_magic(&bytes) {
                                     return Ok(FetchedArticlePayload::Pdf(bytes));
+                                }
+                                if bytes.len() > MAX_ARTICLE_HTML_BYTES {
+                                    anyhow::bail!("article page is too large to fetch");
                                 }
                                 if kind == ArticleContentKind::Pdf {
                                     // Server claimed application/pdf, but bytes aren't a PDF.
@@ -1490,7 +1656,12 @@ fn fetch_article_payload_with_retry(
                     Err(e) => last_error = Some(e.into()),
                 }
             }
-            Err(e) => last_error = Some(e.into()),
+            Err(e) => {
+                if is_non_retryable_request_error(&e) {
+                    return Err(e.into());
+                }
+                last_error = Some(e.into());
+            }
         }
         if attempt < max_attempts {
             let delay = cfg
@@ -1683,7 +1854,63 @@ struct OffloadDnsState {
     waker: Option<Waker>,
 }
 
-/// Runs blocking OS DNS resolution on a dedicated worker thread so
+struct DnsJob {
+    host: String,
+    state: Arc<Mutex<OffloadDnsState>>,
+}
+
+/// Fixed-size worker pool for offloaded blocking OS DNS lookups so slow
+/// `getaddrinfo` calls neither stall `reqwest`'s Tokio runtime nor spawn
+/// unbounded detached OS threads.
+fn dns_worker_pool() -> &'static mpsc::SyncSender<DnsJob> {
+    static POOL: OnceLock<mpsc::SyncSender<DnsJob>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<DnsJob>(DNS_POOL_QUEUE_CAPACITY);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        for worker_idx in 0..DNS_POOL_WORKERS {
+            let rx_clone = Arc::clone(&shared_rx);
+            let _ = thread::Builder::new()
+                .name(format!("pincer-dns-{worker_idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let guard = rx_clone
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.recv()
+                    };
+                    let Ok(job) = job else {
+                        break;
+                    };
+                    let res = (job.host.as_str(), 0).to_socket_addrs().and_then(|iter| {
+                        let addrs: Vec<SocketAddr> =
+                            iter.filter(|sa| is_public_ip(sa.ip())).collect();
+                        if addrs.is_empty() {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "refusing connection to non-public IP address",
+                            ))
+                        } else {
+                            Ok(addrs)
+                        }
+                    });
+                    let waker = {
+                        let mut guard = job
+                            .state
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.result = Some(res);
+                        guard.waker.take()
+                    };
+                    if let Some(w) = waker {
+                        w.wake();
+                    }
+                });
+        }
+        tx
+    })
+}
+
+/// Runs blocking OS DNS resolution on the bounded DNS worker pool so
 /// `reqwest::blocking::Client`'s single-threaded Tokio runtime and timeout
 /// timers are never stalled by slow `getaddrinfo` calls.
 struct OffloadDnsFuture {
@@ -1728,40 +1955,39 @@ impl reqwest::dns::Resolve for PublicOnlyResolver {
             result: None,
             waker: None,
         }));
-        let worker_state = Arc::clone(&state);
-        if let Err(err) = thread::Builder::new()
-            .name("pincer-dns".to_string())
-            .spawn(move || {
-                let res = (host.as_str(), 0).to_socket_addrs().and_then(|iter| {
-                    let addrs: Vec<SocketAddr> = iter.filter(|sa| is_public_ip(sa.ip())).collect();
-                    if addrs.is_empty() {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "refusing connection to non-public IP address",
-                        ))
-                    } else {
-                        Ok(addrs)
-                    }
-                });
-                let waker = {
-                    let mut guard = worker_state
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    guard.result = Some(res);
-                    guard.waker.take()
-                };
-                if let Some(w) = waker {
-                    w.wake();
-                }
-            })
-        {
+        let job = DnsJob {
+            host,
+            state: Arc::clone(&state),
+        };
+        if let Err(err) = dns_worker_pool().try_send(job) {
+            let io_err = std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("DNS resolver pool saturated: {err}"),
+            );
             let mut guard = state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            guard.result = Some(Err(err));
+            guard.result = Some(Err(io_err));
         }
         Box::pin(OffloadDnsFuture { state })
     }
+}
+
+fn is_non_retryable_request_error(err: &reqwest::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(source) = cur {
+        let msg = source.to_string().to_ascii_lowercase();
+        if msg.contains("refusing ")
+            || msg.contains("too many redirects")
+            || msg.contains("certificate")
+            || msg.contains("invalid peer")
+            || msg.contains("unknown issuer")
+        {
+            return true;
+        }
+        cur = source.source();
+    }
+    false
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1966,12 +2192,13 @@ pub fn fetch_stories_batch(
             .map(|(lobsters, hacker_news)| merge_all_results(lobsters, hacker_news))
             .collect();
     }
+    let end_page = start_page.saturating_add(count);
     match feed.source() {
         Some(Source::Lobsters) => {
             // Lobsters pages are independent — fetch in parallel with scoped threads
             let mut results = Vec::with_capacity(count as usize);
             thread::scope(|scope| {
-                let handles: Vec<_> = (start_page..start_page + count)
+                let handles: Vec<_> = (start_page..end_page)
                     .map(|p| scope.spawn(move || fetch_lobsters_stories(feed, p)))
                     .collect();
                 for handle in handles {
@@ -1993,7 +2220,7 @@ pub fn fetch_stories_batch(
             let ids = match get_json_with_retry::<Vec<u64>>(&ids_url) {
                 Ok(ids) => ids,
                 Err(e) => {
-                    return (start_page..start_page + count)
+                    return (start_page..end_page)
                         .map(|_| Err(anyhow::anyhow!(e.to_string())))
                         .collect();
                 }
@@ -2001,7 +2228,7 @@ pub fn fetch_stories_batch(
             // Fetch each page's items in parallel scoped threads
             let mut results = Vec::with_capacity(count as usize);
             thread::scope(|scope| {
-                let handles: Vec<_> = (start_page..start_page + count)
+                let handles: Vec<_> = (start_page..end_page)
                     .map(|p| {
                         let ids = &ids;
                         scope.spawn(move || {
@@ -2079,9 +2306,7 @@ pub fn fetch_stories_batch(
             });
             results
         }
-        Some(Source::Rss) => (start_page..start_page + count)
-            .map(fetch_rss_stories)
-            .collect(),
+        Some(Source::Rss) => (start_page..end_page).map(fetch_rss_stories).collect(),
         None => Vec::new(),
     }
 }
@@ -2179,6 +2404,9 @@ pub fn search_hn_algolia(query: &str) -> anyhow::Result<Vec<Story>> {
     let mut stories = Vec::with_capacity(resp.hits.len());
     for hit in resp.hits {
         let short_id = hit.object_id;
+        if !is_valid_short_id(&short_id) {
+            continue;
+        }
         let comments_url = format!("https://news.ycombinator.com/item?id={short_id}");
         let story_url = hit
             .url
@@ -2216,49 +2444,55 @@ fn fetch_rss_stories(page: u32) -> anyhow::Result<Vec<Story>> {
     }
     let mut per_feed: Vec<Vec<Story>> = Vec::new();
     let mut last_error: Option<anyhow::Error> = None;
-    thread::scope(|scope| {
-        let handles: Vec<_> = sources
-            .iter()
-            .filter_map(|src| {
-                validate_public_web_url(&src.url)
-                    .ok()
-                    .map(|url| (src.name.clone(), url))
-            })
-            .map(|(name, url)| {
-                scope.spawn(move || -> anyhow::Result<Vec<Story>> {
-                    let client = untrusted_http_client()?;
-                    let resp = client
-                        .get(&url)
-                        .header(
-                            reqwest::header::ACCEPT,
-                            "application/rss+xml,application/atom+xml,application/xml,text/xml,*/*;q=0.5",
-                        )
-                        .header(reqwest::header::ACCEPT_ENCODING, "gzip, deflate")
-                        .send()?
-                        .error_for_status()?;
-                    let bytes = read_response_bytes(
-                        resp,
-                        MAX_ARTICLE_HTML_BYTES,
-                        true,
-                        "RSS feed is too large to fetch",
-                    )?;
-                    let xml = decode_article_bytes(&bytes);
-                    Ok(parse_rss_or_atom_xml(&xml, &name, &url))
+    let valid_sources: Vec<(String, String)> = sources
+        .iter()
+        .take(MAX_CUSTOM_RSS_FEEDS)
+        .filter_map(|src| {
+            validate_public_web_url(&src.url)
+                .ok()
+                .map(|url| (src.name.clone(), url))
+        })
+        .collect();
+    for chunk in valid_sources.chunks(MAX_RSS_CONCURRENCY) {
+        thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(name, url)| {
+                    scope.spawn(move || -> anyhow::Result<Vec<Story>> {
+                        let client = untrusted_http_client()?;
+                        let resp = client
+                            .get(url)
+                            .header(
+                                reqwest::header::ACCEPT,
+                                "application/rss+xml,application/atom+xml,application/xml,text/xml,*/*;q=0.5",
+                            )
+                            .header(reqwest::header::ACCEPT_ENCODING, "gzip, deflate")
+                            .send()?
+                            .error_for_status()?;
+                        let bytes = read_response_bytes(
+                            resp,
+                            MAX_ARTICLE_HTML_BYTES,
+                            true,
+                            "RSS feed is too large to fetch",
+                        )?;
+                        let xml = decode_article_bytes(&bytes);
+                        Ok(parse_rss_or_atom_xml(&xml, name, url))
+                    })
                 })
-            })
-            .collect();
-        for handle in handles {
-            match handle.join() {
-                Ok(Ok(stories)) => {
-                    if !stories.is_empty() {
-                        per_feed.push(stories);
+                .collect();
+            for handle in handles {
+                match handle.join() {
+                    Ok(Ok(stories)) => {
+                        if !stories.is_empty() {
+                            per_feed.push(stories);
+                        }
                     }
+                    Ok(Err(err)) => last_error = Some(err),
+                    Err(_) => last_error = Some(anyhow::anyhow!("RSS feed worker panicked")),
                 }
-                Ok(Err(err)) => last_error = Some(err),
-                Err(_) => last_error = Some(anyhow::anyhow!("RSS feed worker panicked")),
             }
-        }
-    });
+        });
+    }
     if per_feed.is_empty() {
         if let Some(err) = last_error {
             return Err(err);
@@ -2376,13 +2610,14 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
     };
 
     for (idx, item) in doc.select("item").iter().take(30).enumerate() {
-        let title = sanitize_single_line_text(&item.select("title").text());
+        let title = sanitize_single_line_text(&item.select("title").first().text());
         if title.is_empty() {
             continue;
         }
         let link = extract_rss_link(&item, base_url);
-        let desc = html_to_plain_text(&item.select("description").text());
-        let author = sanitize_single_line_text(&item.select("author").text());
+        let desc_raw = item.select("description").first().text();
+        let desc = html_to_plain_text(truncate_utf8_prefix(&desc_raw, MAX_RSS_DESC_BYTES));
+        let author = sanitize_single_line_text(&item.select("author").first().text());
         let short_id = rss_story_id(&tag, &link, idx);
         stories.push(Story {
             short_id,
@@ -2407,7 +2642,7 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
     }
 
     for (idx, entry) in doc.select("entry").iter().take(30).enumerate() {
-        let title = sanitize_single_line_text(&entry.select("title").text());
+        let title = sanitize_single_line_text(&entry.select("title").first().text());
         if title.is_empty() {
             continue;
         }
@@ -2422,23 +2657,29 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
                     None
                 }
             })
-            .or_else(|| entry.select("link").attr("href").map(|s| s.to_string()))
+            .or_else(|| {
+                entry
+                    .select("link")
+                    .first()
+                    .attr("href")
+                    .map(|s| s.to_string())
+            })
             .and_then(|href| resolve_rss_url(&href, base_url))
             .or_else(|| {
-                let text = entry.select("pincer-link").text();
+                let text = entry.select("pincer-link").first().text();
                 resolve_rss_url(&text, base_url)
             })
             .unwrap_or_default();
         let summary_raw = {
-            let s = entry.select("summary").text();
+            let s = entry.select("summary").first().text();
             if s.trim().is_empty() {
-                entry.select("content").text()
+                entry.select("content").first().text()
             } else {
                 s
             }
         };
-        let desc = html_to_plain_text(&summary_raw);
-        let author = sanitize_single_line_text(&entry.select("author name").text());
+        let desc = html_to_plain_text(truncate_utf8_prefix(&summary_raw, MAX_RSS_DESC_BYTES));
+        let author = sanitize_single_line_text(&entry.select("author name").first().text());
         let short_id = rss_story_id(&tag, &link, idx);
         stories.push(Story {
             short_id,
@@ -2460,21 +2701,32 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
     stories
 }
 
+fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 fn extract_rss_link(item: &dom_smoothie::dom_query::Selection<'_>, base_url: &str) -> String {
-    let normalized_link = item.select("pincer-link").text();
+    let normalized_link = item.select("pincer-link").first().text();
     if let Some(resolved) = resolve_rss_url(&normalized_link, base_url) {
         return resolved;
     }
-    let text_link = item.select("link").text();
+    let text_link = item.select("link").first().text();
     if let Some(resolved) = resolve_rss_url(&text_link, base_url) {
         return resolved;
     }
-    if let Some(href) = item.select("link").attr("href") {
+    if let Some(href) = item.select("link").first().attr("href") {
         if let Some(resolved) = resolve_rss_url(&href, base_url) {
             return resolved;
         }
     }
-    let guid = item.select("guid").text();
+    let guid = item.select("guid").first().text();
     resolve_rss_url(&guid, base_url).unwrap_or_default()
 }
 
@@ -2529,7 +2781,12 @@ fn get_json_with_retry<T: DeserializeOwned>(url: &str) -> anyhow::Result<T> {
                     Err(e) => last_error = Some(e.into()),
                 }
             }
-            Err(e) => last_error = Some(e.into()),
+            Err(e) => {
+                if is_non_retryable_request_error(&e) {
+                    return Err(e.into());
+                }
+                last_error = Some(e.into());
+            }
         }
         if attempt < max_attempts {
             let delay = cfg
@@ -2543,7 +2800,8 @@ fn get_json_with_retry<T: DeserializeOwned>(url: &str) -> anyhow::Result<T> {
 }
 
 fn build_http_client(no_proxy: bool) -> anyhow::Result<reqwest::blocking::Client> {
-    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+    let trusted_api_only = !no_proxy;
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
             return attempt.error("too many redirects");
         }
@@ -2551,6 +2809,9 @@ fn build_http_client(no_proxy: bool) -> anyhow::Result<reqwest::blocking::Client
         if let Some(prev) = attempt.previous().last() {
             if prev.scheme() == "https" && target.scheme() == "http" {
                 return attempt.error("refusing HTTPS-to-HTTP redirect downgrade");
+            }
+            if trusted_api_only && prev.host_str() != target.host_str() {
+                return attempt.error("refusing cross-host redirect on API client");
             }
         }
         if let Err(err) = validate_public_web_url(target.as_str()) {
@@ -2820,7 +3081,11 @@ where
 
     let comments_url = format!("https://news.ycombinator.com/item?id={short_id}");
     let title = sanitize_single_line_text(story_item.title.as_deref().unwrap_or("[no title]"));
-    let url = sanitize_single_line_text(story_item.url.as_deref().unwrap_or(comments_url.as_str()));
+    let url = {
+        let raw =
+            sanitize_single_line_text(story_item.url.as_deref().unwrap_or(comments_url.as_str()));
+        normalize_web_url(&raw).unwrap_or_else(|| comments_url.clone())
+    };
     let mut comments = Vec::new();
     let mut visited = HashSet::new();
     visited.insert(story_id);
@@ -2854,13 +3119,18 @@ fn collect_hn_comments(
     out: &mut Vec<Comment>,
     visited: &mut HashSet<u64>,
 ) -> anyhow::Result<()> {
-    if depth >= MAX_HN_COMMENT_DEPTH || out.len() >= MAX_HN_COMMENTS {
+    if depth >= MAX_HN_COMMENT_DEPTH
+        || out.len() >= MAX_HN_COMMENTS
+        || visited.len() >= MAX_HN_FETCHED_ITEMS
+    {
         return Ok(());
     }
+    let remaining_items = MAX_HN_FETCHED_ITEMS.saturating_sub(visited.len());
     let pending: Vec<u64> = kids
         .iter()
         .copied()
         .filter(|id| visited.insert(*id))
+        .take(remaining_items)
         .collect();
     for chunk in pending.chunks(runtime_config().hn_comments_fetch_concurrency.max(1)) {
         if out.len() >= MAX_HN_COMMENTS {
@@ -2933,13 +3203,18 @@ fn collect_hn_comments_progressive<F>(
 where
     F: FnMut(StoryDetail),
 {
-    if depth >= MAX_HN_COMMENT_DEPTH || out.len() >= MAX_HN_COMMENTS {
+    if depth >= MAX_HN_COMMENT_DEPTH
+        || out.len() >= MAX_HN_COMMENTS
+        || visited.len() >= MAX_HN_FETCHED_ITEMS
+    {
         return Ok(());
     }
+    let remaining_items = MAX_HN_FETCHED_ITEMS.saturating_sub(visited.len());
     let pending: Vec<u64> = kids
         .iter()
         .copied()
         .filter(|id| visited.insert(*id))
+        .take(remaining_items)
         .collect();
     for chunk in pending.chunks(runtime_config().hn_comments_fetch_concurrency.max(1)) {
         if out.len() >= MAX_HN_COMMENTS {
@@ -3140,7 +3415,7 @@ fn html_to_plain_text(input: &str) -> String {
                     prev_was_space = false;
                 }
             }
-            _ if in_tag => {
+            _ if in_tag && tag_buf.len() < 16 => {
                 tag_buf.push(ch);
             }
             _ => {}
@@ -3772,5 +4047,53 @@ mod tests {
             err.to_string().contains("dimensions too large"),
             "expected pre-decode dimension rejection, got: {err}"
         );
+    }
+
+    #[test]
+    fn sanitization_caps_combining_marks_and_strips_extended_invisible_chars() {
+        let zalgo = format!("a{}b", "\u{0301}".repeat(50));
+        let cleaned = super::sanitize_terminal_text(&zalgo);
+        assert_eq!(cleaned.chars().count(), 6); // 'a' + 4 combining marks + 'b'
+
+        let invisible = "hi\u{00AD}\u{E0041}\u{2062}there";
+        assert_eq!(super::sanitize_terminal_text(invisible), "hithere");
+        assert_eq!(
+            super::sanitize_single_line_text("line1\u{2028}line2\u{2029}line3"),
+            "line1 line2 line3"
+        );
+    }
+
+    #[test]
+    fn fallback_html_and_rss_avoid_nested_quadratic_concatenation_and_cap_feeds() {
+        let nested_html = format!(
+            "<html><body>{}Enough readable text inside deeply nested containers for extraction.{}</body></html>",
+            "<div class=\"content\">".repeat(60),
+            "</div>".repeat(60)
+        );
+        let art = super::extract_fallback_html_text(&nested_html, "https://example.com/n").unwrap();
+        assert_eq!(
+            art.text
+                .matches("Enough readable text inside deeply nested containers")
+                .count(),
+            1
+        );
+
+        let huge_desc = "x".repeat(super::MAX_RSS_DESC_BYTES * 2);
+        let rss = format!(
+            "<rss><channel><item><title>Big</title><link>https://example.com/1</link><description>{huge_desc}</description></item></channel></rss>"
+        );
+        let items = super::parse_rss_or_atom_xml(&rss, "big", "https://example.com/rss");
+        assert_eq!(items.len(), 1);
+        assert!(items[0].description_plain.len() <= super::MAX_RSS_DESC_BYTES);
+
+        let many: Vec<super::RssFeedSource> = (0..100)
+            .map(|i| super::RssFeedSource {
+                name: format!("feed{i}"),
+                url: format!("https://example.com/feed{i}.xml"),
+            })
+            .collect();
+        super::set_custom_rss_feeds(many);
+        assert_eq!(super::custom_rss_feeds().len(), super::MAX_CUSTOM_RSS_FEEDS);
+        super::set_custom_rss_feeds(Vec::new());
     }
 }

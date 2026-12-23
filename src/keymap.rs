@@ -104,6 +104,12 @@ impl Keymap {
     }
 
     pub fn action_for(self, context: KeyContext, code: KeyCode) -> Option<KeyAction> {
+        if context == KeyContext::Search {
+            return match self.preset {
+                KeymapPreset::Vim => Self::vim_action(context, code),
+                KeymapPreset::Plain => Self::plain_action(context, code),
+            };
+        }
         Self::global_action(code).or_else(|| match self.preset {
             KeymapPreset::Vim => Self::vim_action(context, code),
             KeymapPreset::Plain => Self::plain_action(context, code),
@@ -430,5 +436,27 @@ mod tests {
             map.action_for(KeyContext::Article, KeyCode::Char('r')),
             Some(KeyAction::Refresh)
         );
+    }
+
+    #[test]
+    fn search_context_bypasses_global_actions_and_maps_search_controls() {
+        for preset in [KeymapPreset::Vim, KeymapPreset::Plain] {
+            let map = Keymap::new(preset);
+            assert_eq!(
+                map.action_for(KeyContext::Search, KeyCode::Esc),
+                Some(KeyAction::SearchCancel)
+            );
+            assert_eq!(
+                map.action_for(KeyContext::Search, KeyCode::Backspace),
+                Some(KeyAction::SearchBackspace)
+            );
+            assert_eq!(
+                map.action_for(KeyContext::Search, KeyCode::Enter),
+                Some(KeyAction::SearchApply)
+            );
+            assert_eq!(map.action_for(KeyContext::Search, KeyCode::Char('q')), None);
+            assert_eq!(map.action_for(KeyContext::Search, KeyCode::Char('o')), None);
+            assert_eq!(map.action_for(KeyContext::Search, KeyCode::Char('y')), None);
+        }
     }
 }

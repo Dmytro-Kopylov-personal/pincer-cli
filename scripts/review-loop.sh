@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -u
+set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT" || exit 1
@@ -38,7 +38,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --max)
-      if [[ $# -lt 2 || ! "$2" =~ ^[0-9]+$ ]]; then
+      if [[ $# -lt 2 || ! "$2" =~ ^[0-9]{1,9}$ ]]; then
         echo "error: --max requires a non-negative integer" >&2
         exit 2
       fi
@@ -82,7 +82,7 @@ run_review_pass() {
     cargo audit || return 1
   elif [[ "$require_audit" -eq 1 ]]; then
     echo "cargo audit is required but not installed." >&2
-    echo "Install with: cargo install cargo-audit" >&2
+    echo "Install with: cargo install cargo-audit --version =0.23.0 --locked" >&2
     return 1
   else
     echo "Skipping cargo audit (not installed)."

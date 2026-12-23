@@ -1124,10 +1124,24 @@ fn draw_story_preview(f: &mut Frame, app: &mut App, area: Rect, palette: &Palett
     )));
 
     // Body preview: self-post description -> cached article excerpt -> cached top comments -> quick actions.
-    // Do not clip to viewport height so `{`/`}` and mouse wheel can scroll long previews.
+    // Cap input bytes before wrapping so huge cached articles/descriptions never
+    // trigger multi-megabyte per-frame re-wrapping.
     const MAX_PREVIEW_BODY_LINES: usize = 200;
+    const MAX_PREVIEW_SOURCE_BYTES: usize = 32 * 1024;
+    const MAX_PREVIEW_COMMENT_BYTES: usize = 4 * 1024;
+    fn preview_prefix(text: &str, max_bytes: usize) -> &str {
+        if text.len() <= max_bytes {
+            return text;
+        }
+        let mut end = max_bytes;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        &text[..end]
+    }
     if !story.description_plain.trim().is_empty() {
-        for wrapped in crate::app::wrap_plain_text(story.description_plain.trim(), width)
+        let excerpt = preview_prefix(story.description_plain.trim(), MAX_PREVIEW_SOURCE_BYTES);
+        for wrapped in crate::app::wrap_plain_text(excerpt, width)
             .into_iter()
             .take(MAX_PREVIEW_BODY_LINES)
         {
@@ -1143,7 +1157,8 @@ fn draw_story_preview(f: &mut Frame, app: &mut App, area: Rect, palette: &Palett
                 .fg(palette.accent)
                 .add_modifier(Modifier::BOLD),
         )));
-        for wrapped in crate::app::wrap_plain_text(&article.text, width)
+        let excerpt = preview_prefix(&article.text, MAX_PREVIEW_SOURCE_BYTES);
+        for wrapped in crate::app::wrap_plain_text(excerpt, width)
             .into_iter()
             .filter(|l| crate::api::parse_article_image_marker(l).is_none())
             .take(MAX_PREVIEW_BODY_LINES)
@@ -1186,7 +1201,8 @@ fn draw_story_preview(f: &mut Frame, app: &mut App, area: Rect, palette: &Palett
             }
             lines.push(Line::from(header_spans));
             used += 1;
-            for wrapped in crate::app::wrap_plain_text(&c.comment_plain, width)
+            let excerpt = preview_prefix(&c.comment_plain, MAX_PREVIEW_COMMENT_BYTES);
+            for wrapped in crate::app::wrap_plain_text(excerpt, width)
                 .into_iter()
                 .take(12)
             {
@@ -2350,12 +2366,16 @@ fn highlight_matches_spans(
         .collect();
 
     let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut non_match_start: Option<usize> = None;
     let mut index = 0;
     while index < indexed.len() {
         let is_match = index + query_chars.len() <= lower.len()
             && lower[index..index + query_chars.len()] == query_chars[..];
         if is_match {
             let start = indexed[index].0;
+            if let Some(nm_start) = non_match_start.take() {
+                spans.push(Span::styled(line[nm_start..start].to_string(), base));
+            }
             let end = indexed
                 .get(index + query_chars.len())
                 .map(|(byte, _)| *byte)
@@ -2363,14 +2383,14 @@ fn highlight_matches_spans(
             spans.push(Span::styled(line[start..end].to_string(), match_style));
             index += query_chars.len();
         } else {
-            let start = indexed[index].0;
-            let end = indexed
-                .get(index + 1)
-                .map(|(byte, _)| *byte)
-                .unwrap_or(line.len());
-            spans.push(Span::styled(line[start..end].to_string(), base));
+            if non_match_start.is_none() {
+                non_match_start = Some(indexed[index].0);
+            }
             index += 1;
         }
+    }
+    if let Some(nm_start) = non_match_start {
+        spans.push(Span::styled(line[nm_start..].to_string(), base));
     }
     spans
 }
@@ -2564,61 +2584,70 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
         };
 
         let body_indent = BODY_INDENTS[depth];
-        let body_lines: Vec<Line> = if app.is_comment_collapsed(actual_index) {
-            let reply_count = app.comment_reply_count(actual_index);
-            let suffix = match reply_count {
-                0 => String::new(),
-                1 => " (+1 reply)".to_string(),
-                n => format!(" (+{n} replies)"),
-            };
-            let mut collapsed_spans: Vec<Span> = Vec::new();
-            push_body_rails(&mut collapsed_spans, depth, selected, row_bg, palette);
-            collapsed_spans.push(Span::styled(
-                format!("▸ [collapsed]{suffix}"),
-                with_row_bg(
-                    Style::default()
-                        .fg(palette.accent)
-                        .add_modifier(Modifier::ITALIC),
-                ),
-            ));
-            vec![Line::from(collapsed_spans)]
+        let is_collapsed = app.is_comment_collapsed(actual_index);
+        let body_count = if is_collapsed {
+            1
         } else {
             app.wrapped_comment_lines(actual_index)
-                .map(|wrapped| {
-                    wrapped
-                        .iter()
-                        .map(|raw_line| {
-                            let content = raw_line.strip_prefix(body_indent).unwrap_or(raw_line);
-                            let mut row_spans: Vec<Span> = Vec::new();
-                            push_body_rails(&mut row_spans, depth, selected, row_bg, palette);
-                            let rich = style_rich_line(
-                                content,
-                                body_style,
-                                row_bg,
-                                app.active_search.as_deref(),
-                                match_style,
-                                palette,
-                            );
-                            row_spans.extend(rich.spans);
-                            Line::from(row_spans)
-                        })
-                        .collect()
-                })
-                .unwrap_or_default()
+                .map(|w| w.len())
+                .unwrap_or(0)
         };
-
-        let mut block = vec![header];
-        block.extend(body_lines);
-        block.push(Line::from(""));
-        if selected {
-            for line in block.iter_mut() {
+        let total_rows = 1 + body_count + 1;
+        let slice_start = start.saturating_sub(block_start);
+        let slice_end = end.saturating_sub(block_start).min(total_rows);
+        if slice_start >= slice_end {
+            continue;
+        }
+        let apply_sel = |mut line: Line<'static>| -> Line<'static> {
+            if selected {
                 line.style = line.style.bg(palette.selected_bg);
             }
+            line
+        };
+        if slice_start == 0 {
+            window.push(apply_sel(header));
         }
-        let slice_start = start.saturating_sub(block_start);
-        let slice_end = end.saturating_sub(block_start).min(block.len());
-        if slice_start < slice_end {
-            window.extend(block.drain(slice_start..slice_end));
+        let body_start = slice_start.saturating_sub(1);
+        let body_end = slice_end.saturating_sub(1).min(body_count);
+        if body_start < body_end {
+            if is_collapsed {
+                let reply_count = app.comment_reply_count(actual_index);
+                let suffix = match reply_count {
+                    0 => String::new(),
+                    1 => " (+1 reply)".to_string(),
+                    n => format!(" (+{n} replies)"),
+                };
+                let mut collapsed_spans: Vec<Span> = Vec::new();
+                push_body_rails(&mut collapsed_spans, depth, selected, row_bg, palette);
+                collapsed_spans.push(Span::styled(
+                    format!("▸ [collapsed]{suffix}"),
+                    with_row_bg(
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ));
+                window.push(apply_sel(Line::from(collapsed_spans)));
+            } else if let Some(wrapped) = app.wrapped_comment_lines(actual_index) {
+                for raw_line in &wrapped[body_start..body_end] {
+                    let content = raw_line.strip_prefix(body_indent).unwrap_or(raw_line);
+                    let mut row_spans: Vec<Span> = Vec::new();
+                    push_body_rails(&mut row_spans, depth, selected, row_bg, palette);
+                    let rich = style_rich_line(
+                        content,
+                        body_style,
+                        row_bg,
+                        app.active_search.as_deref(),
+                        match_style,
+                        palette,
+                    );
+                    row_spans.extend(rich.spans);
+                    window.push(apply_sel(Line::from(row_spans)));
+                }
+            }
+        }
+        if slice_end == total_rows {
+            window.push(apply_sel(Line::from("")));
         }
     }
 

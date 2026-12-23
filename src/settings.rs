@@ -73,7 +73,7 @@ pub fn resolve(
                 }
             }
             if let Some(page) = startup.page {
-                startup_page = page.max(1);
+                startup_page = page.clamp(1, 1_000);
             }
             if let Some(restore) = startup.restore_feed_page {
                 restore_feed_page = restore;
@@ -110,7 +110,7 @@ pub fn resolve(
                 hn_progressive_initial_comments = value.clamp(1, 200);
             }
             if let Some(value) = perf.hn_progressive_step_comments {
-                hn_progressive_step_comments = value.clamp(1, 200);
+                hn_progressive_step_comments = value.clamp(10, 200);
             }
             if let Some(value) = perf.hn_comments_fetch_concurrency {
                 hn_comments_fetch_concurrency = value.clamp(1, MAX_HN_COMMENTS_CONCURRENCY);
@@ -120,6 +120,7 @@ pub fn resolve(
             let mapped = feeds
                 .iter()
                 .filter(|f| !f.url.trim().is_empty())
+                .take(api::MAX_CUSTOM_RSS_FEEDS)
                 .map(|f| api::RssFeedSource {
                     name: api::sanitize_single_line_text(&f.name),
                     url: f.url.trim().to_string(),
@@ -161,7 +162,7 @@ pub fn resolve(
     }
     if let Ok(value) = std::env::var("PINCER_STARTUP_PAGE") {
         match value.parse::<u32>() {
-            Ok(page) => startup_page = page.max(1),
+            Ok(page) => startup_page = page.clamp(1, 1_000),
             Err(err) => {
                 app.status = format!(
                     "Config warning: invalid startup page: {}",
@@ -205,7 +206,7 @@ pub fn resolve(
         hn_progressive_initial_comments = value.clamp(1, 200);
     }
     if let Some(value) = parse_env_usize("PINCER_HN_PROGRESSIVE_STEP_COMMENTS", app) {
-        hn_progressive_step_comments = value.clamp(1, 200);
+        hn_progressive_step_comments = value.clamp(10, 200);
     }
     if let Some(value) = parse_env_usize("PINCER_HN_COMMENTS_FETCH_CONCURRENCY", app) {
         hn_comments_fetch_concurrency = value.clamp(1, MAX_HN_COMMENTS_CONCURRENCY);
@@ -224,7 +225,7 @@ pub fn resolve(
     }
 
     let keymap = Keymap::new(preset);
-    if keymap.preset() != KeymapPreset::Vim {
+    if keymap.preset() != KeymapPreset::Vim && !app.status.starts_with("Config warning:") {
         app.status = format!("Loaded {} keymap preset", keymap.preset().as_str());
     }
     (

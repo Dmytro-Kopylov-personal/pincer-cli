@@ -44,8 +44,13 @@ pub struct PersistedState {
 
 pub fn load_state() -> anyhow::Result<Option<PersistedState>> {
     let path = state_file_path()?;
-    if fs::symlink_metadata(&path).is_err() {
-        return Ok(None);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("inspecting persisted state {}", path.display()));
+        }
     }
     let content = read_bounded_file(&path, MAX_STATE_FILE_BYTES)
         .with_context(|| format!("reading persisted state from {}", path.display()))?;
@@ -56,7 +61,13 @@ pub fn load_state() -> anyhow::Result<Option<PersistedState>> {
 
 pub fn save_state(state: &PersistedState) -> anyhow::Result<()> {
     let path = state_file_path()?;
-    let json = serde_json::to_string_pretty(state).context("serializing persisted state")?;
+    let mut json = serde_json::to_string_pretty(state).context("serializing persisted state")?;
+    if json.len() > MAX_STATE_FILE_BYTES {
+        json = serde_json::to_string(state).context("serializing compact persisted state")?;
+    }
+    if json.len() > MAX_STATE_FILE_BYTES {
+        anyhow::bail!("persisted state exceeds size limit ({MAX_STATE_FILE_BYTES} bytes)");
+    }
     write_atomic(&path, &json)
 }
 
@@ -158,11 +169,14 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
             }
             true
         }
-        Err(_) => false,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting directory {}", dir.display()));
+        }
     };
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
         if !existed {
             fs::DirBuilder::new()
                 .recursive(true)
@@ -170,14 +184,38 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
                 .create(dir)
                 .with_context(|| format!("creating private directory {}", dir.display()))?;
         }
-        // Open the directory fd with O_NOFOLLOW | O_DIRECTORY and apply fchmod
-        // on the open descriptor to prevent TOCTOU symlink replacement.
-        if let Ok(dir_fd) = OpenOptions::new()
+        // Open the directory fd with O_NOFOLLOW | O_DIRECTORY, verify ownership,
+        // and apply fchmod on the open descriptor to prevent TOCTOU races.
+        let dir_fd = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(dir)
-        {
-            let _ = dir_fd.set_permissions(fs::Permissions::from_mode(0o700));
+            .with_context(|| format!("opening private directory {}", dir.display()))?;
+        let meta = dir_fd
+            .metadata()
+            .with_context(|| format!("inspecting private directory {}", dir.display()))?;
+        // SAFETY: `geteuid()` is a standard POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            anyhow::bail!(
+                "refusing directory {} not owned by current user",
+                dir.display()
+            );
+        }
+        dir_fd
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("securing permissions on {}", dir.display()))?;
+        let final_mode = dir_fd
+            .metadata()
+            .with_context(|| format!("verifying permissions on {}", dir.display()))?
+            .permissions()
+            .mode();
+        if (final_mode & 0o077) != 0 {
+            anyhow::bail!(
+                "refusing directory {} with group/other permissions ({:o})",
+                dir.display(),
+                final_mode & 0o777
+            );
         }
     }
     #[cfg(not(unix))]
@@ -232,16 +270,34 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> anyhow::Result<()> {
     guard.disarm();
     // Best-effort directory sync so the rename itself is durable.
     if let Some(parent) = path.parent() {
-        if let Ok(dir) = fs::File::open(parent) {
+        let mut dir_opts = OpenOptions::new();
+        dir_opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            dir_opts.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+        }
+        if let Ok(dir) = dir_opts.open(parent) {
             let _ = dir.sync_all();
         }
     }
     Ok(())
 }
 
-fn state_file_path() -> anyhow::Result<PathBuf> {
+/// Resolves and validates `$HOME`, rejecting unset, empty, or relative values
+/// that would otherwise redirect config, state, and cache into the current
+/// working directory.
+pub(crate) fn validated_home_dir() -> anyhow::Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".config/pincer-cli/state.json"))
+    let path = PathBuf::from(&home);
+    if home.is_empty() || !path.is_absolute() {
+        anyhow::bail!("refusing empty or relative HOME directory");
+    }
+    Ok(path)
+}
+
+fn state_file_path() -> anyhow::Result<PathBuf> {
+    Ok(validated_home_dir()?.join(".config/pincer-cli/state.json"))
 }
 
 #[cfg(test)]

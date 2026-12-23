@@ -246,9 +246,10 @@ pub struct App {
     pub link_picker_selected: usize,
     /// Whether inline article images are enabled (`I` toggles live).
     pub images_enabled: bool,
-    /// Terminal graphics protocol picker (halfblocks in headless/tests,
-    /// auto-detected Kitty/iTerm2/Sixel/Halfblocks in real terminals).
-    pub picker: Picker,
+    /// Terminal graphics protocol picker, lazily initialized only when pixel
+    /// images are enabled so `Picker::halfblocks()` does not mutate tmux
+    /// `allow-passthrough` when images are disabled or non-TTY.
+    pub picker: Option<Picker>,
     image_cache: HashMap<String, DynamicImage>,
     image_cache_order: VecDeque<String>,
     image_cache_bytes: usize,
@@ -357,7 +358,7 @@ impl App {
             link_picker_links: Vec::new(),
             link_picker_selected: 0,
             images_enabled: true,
-            picker: Picker::halfblocks(),
+            picker: None,
             image_cache: HashMap::new(),
             image_cache_order: VecDeque::new(),
             image_cache_bytes: 0,
@@ -718,7 +719,11 @@ impl App {
     }
 
     pub fn load_read_history(&mut self, keys: Vec<String>) {
-        for key in keys {
+        let skip = keys.len().saturating_sub(READ_HISTORY_CAPACITY);
+        for key in keys.into_iter().skip(skip) {
+            if key.len() > 80 {
+                continue;
+            }
             if self.read_story_keys.insert(key.clone()) {
                 self.read_order.push_back(key);
             }
@@ -775,6 +780,11 @@ impl App {
             self.needs_redraw = true;
             Some(false)
         } else {
+            if self.bookmarks.len() >= MAX_BOOKMARKS {
+                self.status = format!("Bookmark limit reached ({MAX_BOOKMARKS} max)");
+                self.needs_redraw = true;
+                return None;
+            }
             self.bookmarks.push(story);
             self.needs_redraw = true;
             Some(true)
@@ -969,17 +979,21 @@ impl App {
     }
 
     pub fn set_image_picker(&mut self, picker: Picker) {
-        self.picker = picker;
+        self.picker = Some(picker);
         self.article_rows_key = None;
+    }
+
+    pub fn ensure_image_picker(&mut self) -> Picker {
+        self.picker.get_or_insert_with(Picker::halfblocks).clone()
     }
 
     #[must_use]
     pub fn image_protocol_label(&self) -> &'static str {
-        match self.picker.protocol_type() {
-            ProtocolType::Kitty => "Kitty",
-            ProtocolType::Iterm2 => "iTerm2",
-            ProtocolType::Sixel => "Sixel",
-            ProtocolType::Halfblocks => "Halfblocks",
+        match self.picker.as_ref().map(Picker::protocol_type) {
+            Some(ProtocolType::Kitty) => "Kitty",
+            Some(ProtocolType::Iterm2) => "iTerm2",
+            Some(ProtocolType::Sixel) => "Sixel",
+            Some(ProtocolType::Halfblocks) | None => "Halfblocks",
         }
     }
 
@@ -1087,7 +1101,7 @@ impl App {
         if !needs_encode {
             return;
         }
-        let picker = self.picker.clone();
+        let picker = self.ensure_image_picker();
         if let Some(ArticleImageState::Loaded {
             image,
             inline,
@@ -1106,7 +1120,8 @@ impl App {
     }
 
     /// Lazily encodes a full-resolution `Protocol` for the lightbox modal at
-    /// exact cell dimensions `(width, height)`.
+    /// exact cell dimensions `(width, height)`, evicting non-active lightbox
+    /// buffers so only one full-screen protocol is retained in memory.
     pub fn ensure_lightbox_protocol(&mut self, idx: usize, width: u16, height: u16) {
         if width < 4 || height < 2 {
             return;
@@ -1122,7 +1137,20 @@ impl App {
         if !needs_encode {
             return;
         }
-        let picker = self.picker.clone();
+        let picker = self.ensure_image_picker();
+        for (i, slot) in self.article_image_states.iter_mut().enumerate() {
+            if i != idx {
+                if let ArticleImageState::Loaded {
+                    lightbox,
+                    lightbox_size,
+                    ..
+                } = slot
+                {
+                    *lightbox = None;
+                    *lightbox_size = (0, 0);
+                }
+            }
+        }
         if let Some(ArticleImageState::Loaded {
             image,
             lightbox,
@@ -1152,6 +1180,19 @@ impl App {
                 self.image_lightbox_index = self
                     .image_lightbox_index
                     .min(self.article_images.len().saturating_sub(1));
+            }
+        } else {
+            // Release full-screen lightbox protocol buffers when closed.
+            for slot in &mut self.article_image_states {
+                if let ArticleImageState::Loaded {
+                    lightbox,
+                    lightbox_size,
+                    ..
+                } = slot
+                {
+                    *lightbox = None;
+                    *lightbox_size = (0, 0);
+                }
             }
         }
         self.needs_redraw = true;
@@ -3386,5 +3427,23 @@ mod tests {
         app.global_search_query = Some("rust".to_string());
         app.fail_global_search("rust".to_string(), "\x1b[31merr\x1b[0m".to_string());
         assert_eq!(app.status, "Error searching HN: err");
+    }
+
+    #[test]
+    fn image_picker_is_lazy_and_bookmarks_enforce_max_cap() {
+        let mut app = App::new();
+        assert!(
+            app.picker.is_none(),
+            "App::new must not initialize Picker eagerly"
+        );
+        let saved: Vec<Story> = (0..super::MAX_BOOKMARKS)
+            .map(|i| story(&format!("b{i}"), Feed::Hottest, &format!("Book {i}")))
+            .collect();
+        app.load_bookmarks(saved);
+        app.stories = vec![story("overflow", Feed::Hottest, "Overflow")];
+        app.selected = 0;
+        assert_eq!(app.toggle_selected_bookmark(), None);
+        assert_eq!(app.bookmarks.len(), super::MAX_BOOKMARKS);
+        assert!(app.status.contains("Bookmark limit"));
     }
 }

@@ -1,5 +1,5 @@
 use crate::keymap::KeymapPreset;
-use crate::state::read_bounded_config_file;
+use crate::state::{read_bounded_config_file, validated_home_dir};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -172,8 +172,12 @@ impl FromStr for Theme {
 
 pub fn load_config() -> anyhow::Result<Option<PersistedConfig>> {
     let path = config_file_path()?;
-    if !path.exists() {
-        return Ok(None);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("inspecting config {}", path.display()));
+        }
     }
     let content = read_bounded_config_file(&path, MAX_CONFIG_FILE_BYTES)
         .with_context(|| format!("reading config from {}", path.display()))?;
@@ -183,8 +187,7 @@ pub fn load_config() -> anyhow::Result<Option<PersistedConfig>> {
 }
 
 fn config_file_path() -> anyhow::Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME is not set")?;
-    Ok(PathBuf::from(home).join(".config/pincer-cli/config.json"))
+    Ok(validated_home_dir()?.join(".config/pincer-cli/config.json"))
 }
 
 #[cfg(test)]

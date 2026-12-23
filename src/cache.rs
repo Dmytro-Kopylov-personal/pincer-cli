@@ -2,7 +2,7 @@ use crate::api::{
     deserialize_null_default, is_valid_short_id, sanitize_story, sanitize_story_detail, Comment,
     Feed, Story, StoryDetail, MAX_HN_COMMENTS,
 };
-use crate::state::{read_bounded_file, write_atomic};
+use crate::state::{read_bounded_file, validated_home_dir, write_atomic};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +14,8 @@ const TTL_FRESH: Duration = Duration::from_secs(60);
 const TTL_STALE_MAX: Duration = Duration::from_secs(300);
 const MAX_CACHE_FILE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DISK_CACHE_FILES: usize = 200;
+const MAX_DISK_CACHE_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_RECENT_TEMP_FILES: usize = 16;
 const PRUNE_EVERY_N_WRITES: usize = 20;
 const STALE_TEMP_FILE_AGE: Duration = Duration::from_secs(3600);
 const BG_CACHE_QUEUE_CAPACITY: usize = 64;
@@ -40,7 +42,11 @@ fn cache_writer() -> Option<&'static SyncSender<CacheWriteJob>> {
                         if writes_since_prune >= PRUNE_EVERY_N_WRITES {
                             writes_since_prune = 0;
                             if let Some(dir) = job.path.parent() {
-                                prune_cache_dir(dir, MAX_DISK_CACHE_FILES);
+                                prune_cache_dir(
+                                    dir,
+                                    MAX_DISK_CACHE_FILES,
+                                    MAX_DISK_CACHE_TOTAL_BYTES,
+                                );
                             }
                         }
                     }
@@ -50,12 +56,14 @@ fn cache_writer() -> Option<&'static SyncSender<CacheWriteJob>> {
         .as_ref()
 }
 
-fn prune_cache_dir(dir: &Path, max_files: usize) {
+fn prune_cache_dir(dir: &Path, max_files: usize, max_total_bytes: u64) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let now = SystemTime::now();
-    let mut files: Vec<(PathBuf, SystemTime)> = Vec::new();
+    let mut files: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+    let mut recent_temps: Vec<(PathBuf, SystemTime)> = Vec::new();
+    let mut total_bytes: u64 = 0;
     for entry in entries.flatten() {
         let path = entry.path();
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -73,20 +81,37 @@ fn prune_cache_dir(dir: &Path, max_files: usize) {
                 .is_ok_and(|age| age >= STALE_TEMP_FILE_AGE)
             {
                 let _ = fs::remove_file(&path);
+            } else {
+                recent_temps.push((path, mtime));
             }
             continue;
         }
         if path.extension().and_then(|s| s.to_str()) == Some("json") {
-            files.push((path, mtime));
+            let size = meta.len();
+            total_bytes = total_bytes.saturating_add(size);
+            files.push((path, mtime, size));
         }
     }
-    if files.len() <= max_files {
+    if recent_temps.len() > MAX_RECENT_TEMP_FILES {
+        recent_temps.sort_by_key(|(_, mtime)| *mtime);
+        let excess = recent_temps.len() - MAX_RECENT_TEMP_FILES;
+        for (path, _) in recent_temps.into_iter().take(excess) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    if files.len() <= max_files && total_bytes <= max_total_bytes {
         return;
     }
-    files.sort_by_key(|(_, mtime)| *mtime);
-    let to_remove = files.len() - max_files;
-    for (path, _) in files.into_iter().take(to_remove) {
-        let _ = fs::remove_file(path);
+    files.sort_by_key(|(_, mtime, _)| *mtime);
+    let mut remaining = files.len();
+    for (path, _, size) in files {
+        if remaining <= max_files && total_bytes <= max_total_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            remaining = remaining.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(size);
+        }
     }
 }
 
@@ -124,8 +149,7 @@ impl CachedStories {
 // ---------------------------------------------------------------------------
 
 fn cache_dir() -> anyhow::Result<PathBuf> {
-    let home = std::env::var("HOME").map_err(|_| anyhow::anyhow!("HOME not set"))?;
-    Ok(PathBuf::from(home).join(".config/pincer-cli/cache"))
+    Ok(validated_home_dir()?.join(".config/pincer-cli/cache"))
 }
 
 fn stories_cache_path(feed: Feed, page: u32) -> anyhow::Result<PathBuf> {
@@ -149,15 +173,6 @@ fn comments_cache_path(feed: Feed, short_id: &str) -> anyhow::Result<PathBuf> {
     Ok(dir.join(format!("comments_{source}_{short_id}.json")))
 }
 
-/// Legacy path used before comment caches were source-scoped.
-fn legacy_comments_cache_path(short_id: &str) -> anyhow::Result<PathBuf> {
-    if !is_valid_short_id(short_id) {
-        anyhow::bail!("invalid story id for legacy disk cache");
-    }
-    let dir = cache_dir()?;
-    Ok(dir.join(format!("comments_{short_id}.json")))
-}
-
 // ---------------------------------------------------------------------------
 // Disk save/load for story pages
 // ---------------------------------------------------------------------------
@@ -175,6 +190,9 @@ pub fn save_stories_to_disk_bg(feed: Feed, page: u32, stories: Vec<Story>) {
     let Ok(json) = serde_json::to_string(&data) else {
         return;
     };
+    if json.len() > MAX_CACHE_FILE_BYTES {
+        return;
+    }
     if let Some(writer) = cache_writer() {
         let _ = writer.try_send(CacheWriteJob { path, json });
     }
@@ -211,20 +229,6 @@ struct SavedStoryDetail {
     comments: Vec<Comment>,
 }
 
-pub fn save_comments_to_disk(feed: Feed, short_id: &str, detail: &StoryDetail) {
-    let Ok(path) = comments_cache_path(feed, short_id) else {
-        return;
-    };
-    let data = SavedStoryDetail {
-        title: detail.title.clone(),
-        url: detail.url.clone(),
-        comments: detail.comments.clone(),
-    };
-    if let Ok(json) = serde_json::to_string(&data) {
-        let _ = write_atomic(&path, &json);
-    }
-}
-
 pub fn save_comments_to_disk_bg(feed: Feed, short_id: String, detail: &StoryDetail) {
     let Ok(path) = comments_cache_path(feed, &short_id) else {
         return;
@@ -237,16 +241,16 @@ pub fn save_comments_to_disk_bg(feed: Feed, short_id: String, detail: &StoryDeta
     let Ok(json) = serde_json::to_string(&data) else {
         return;
     };
+    if json.len() > MAX_CACHE_FILE_BYTES {
+        return;
+    }
     if let Some(writer) = cache_writer() {
         let _ = writer.try_send(CacheWriteJob { path, json });
     }
 }
 
 pub fn load_comments_from_disk(feed: Feed, short_id: &str) -> Option<StoryDetail> {
-    let path = comments_cache_path(feed, short_id)
-        .ok()
-        .filter(|path| fs::symlink_metadata(path).is_ok())
-        .or_else(|| legacy_comments_cache_path(short_id).ok())?;
+    let path = comments_cache_path(feed, short_id).ok()?;
     let json = read_bounded_file(&path, MAX_CACHE_FILE_BYTES).ok()?;
     let mut saved: SavedStoryDetail = serde_json::from_str(&json).ok()?;
     saved
@@ -264,7 +268,7 @@ pub fn load_comments_from_disk(feed: Feed, short_id: &str) -> Option<StoryDetail
 
 #[cfg(test)]
 mod tests {
-    use super::{comments_cache_path, legacy_comments_cache_path};
+    use super::comments_cache_path;
     use crate::api::Feed;
 
     #[test]
@@ -276,7 +280,7 @@ mod tests {
         assert!(comments_cache_path(Feed::Hottest, "a\\b").is_err());
         assert!(comments_cache_path(Feed::Hottest, "id\0evil").is_err());
         assert!(comments_cache_path(Feed::Hottest, "").is_err());
-        assert!(legacy_comments_cache_path("../../etc/passwd").is_err());
+        assert!(comments_cache_path(Feed::HnTop, "../../etc/passwd").is_err());
     }
 
     #[test]
@@ -286,5 +290,45 @@ mod tests {
         assert!(detail.title.is_empty());
         assert!(detail.url.is_empty());
         assert!(detail.comments.is_empty());
+    }
+
+    #[test]
+    fn prune_cache_dir_enforces_total_byte_budget_and_temp_file_cap() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default();
+        let dir =
+            std::env::temp_dir().join(format!("pincer-cache-prune-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 0..4 {
+            let p = dir.join(format!("stories_hottest_p{i}.json"));
+            std::fs::write(&p, "x".repeat(100)).unwrap();
+        }
+        for i in 0..20 {
+            let p = dir.join(format!(".stories.json.tmp.1.{i}"));
+            std::fs::write(&p, "tmp").unwrap();
+        }
+        super::prune_cache_dir(&dir, 100, 250);
+        let mut json_count = 0usize;
+        let mut tmp_count = 0usize;
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".json") {
+                json_count += 1;
+            } else if name.contains(".tmp.") {
+                tmp_count += 1;
+            }
+        }
+        assert!(
+            json_count <= 2,
+            "expected <=2 json files under 250B budget, got {json_count}"
+        );
+        assert!(
+            tmp_count <= super::MAX_RECENT_TEMP_FILES,
+            "expected <= {} temp files, got {tmp_count}",
+            super::MAX_RECENT_TEMP_FILES
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
