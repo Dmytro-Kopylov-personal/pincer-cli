@@ -107,10 +107,12 @@ proptest! {
     /// Fuzz the App state machine with a sequence of random operations.
     /// Verifies invariants hold after every step.
     #[test]
-    fn app_state_machine_fuzz(ops in prop::collection::vec(arb_fuzz_op(), 1..100)) {
+    fn app_state_machine_fuzz(
+        initial_stories in 0usize..6,
+        ops in prop::collection::vec(arb_fuzz_op(), 1..100),
+    ) {
         let mut app = App::new();
         // Seed with 0-5 stories
-        let initial_stories = ops[0..1].len() % 6;
         seed_stories(&mut app, initial_stories);
         check_invariants(&app);
 

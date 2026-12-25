@@ -76,8 +76,9 @@ pub const ARTICLE_IMAGE_MARKER_PREFIX: &str = "[[PINCER_IMG:";
 /// Minimum extracted article length; below this the page is considered
 /// unreadable (paywall, JavaScript-only site, or a non-article page).
 const MIN_ARTICLE_TEXT_CHARS: usize = 40;
-static HTTP_CLIENT: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
-static UNTRUSTED_HTTP_CLIENT: Mutex<Option<reqwest::blocking::Client>> = Mutex::new(None);
+static HTTP_CLIENT: Mutex<Option<(u64, reqwest::blocking::Client)>> = Mutex::new(None);
+static UNTRUSTED_HTTP_CLIENT: Mutex<Option<(u64, reqwest::blocking::Client)>> = Mutex::new(None);
+static CONFIG_GENERATION: AtomicU64 = AtomicU64::new(1);
 static IMG_MARKER_SEQ: AtomicU64 = AtomicU64::new(1);
 static CUSTOM_RSS_FEEDS: Mutex<Vec<RssFeedSource>> = Mutex::new(Vec::new());
 
@@ -131,20 +132,32 @@ impl Default for ApiRuntimeConfig {
 }
 
 pub fn set_runtime_config(config: ApiRuntimeConfig) {
-    if let Ok(mut current) = API_RUNTIME_CONFIG.lock() {
+    {
+        let mut current = API_RUNTIME_CONFIG
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *current = config;
+        CONFIG_GENERATION.fetch_add(1, Ordering::SeqCst);
     }
     // Invalidate cached clients so they are rebuilt with new timeouts.
-    if let Ok(mut client) = HTTP_CLIENT.lock() {
+    {
+        let mut client = HTTP_CLIENT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *client = None;
     }
-    if let Ok(mut client) = UNTRUSTED_HTTP_CLIENT.lock() {
+    {
+        let mut client = UNTRUSTED_HTTP_CLIENT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         *client = None;
     }
 }
 
 fn runtime_config() -> ApiRuntimeConfig {
-    API_RUNTIME_CONFIG.lock().map(|c| *c).unwrap_or_default()
+    *API_RUNTIME_CONFIG
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -438,16 +451,22 @@ pub fn decompress_http_bytes(
     }
     if enc.contains("deflate") {
         let mut out = Vec::new();
-        if ZlibDecoder::new(bytes.as_slice())
+        let zlib_res = ZlibDecoder::new(bytes.as_slice())
             .take(max_bytes.saturating_add(1) as u64)
-            .read_to_end(&mut out)
-            .is_ok()
-            && !out.is_empty()
-        {
-            if out.len() > max_bytes {
-                anyhow::bail!("response is too large after decompression");
+            .read_to_end(&mut out);
+        match zlib_res {
+            Ok(_) => {
+                if out.len() > max_bytes {
+                    anyhow::bail!("response is too large after decompression");
+                }
+                return Ok(out);
             }
-            return Ok(out);
+            Err(err) if !out.is_empty() => {
+                // Already decompressed partial zlib output before erroring;
+                // don't double-inflate via raw DeflateDecoder.
+                anyhow::bail!("failed to decompress deflate response: {err}");
+            }
+            Err(_) => {}
         }
         out.clear();
         DeflateDecoder::new(bytes.as_slice())
@@ -614,16 +633,10 @@ pub fn sanitize_terminal_text(text: &str) -> String {
 /// controls, Bidi overrides, and collapsing newlines/tabs/separators into spaces.
 #[must_use]
 pub fn sanitize_single_line_text(text: &str) -> String {
-    let normalized = text.replace(['\u{2028}', '\u{2029}'], " ");
+    let normalized = text.replace(['\r', '\u{2028}', '\u{2029}'], " ");
     sanitize_terminal_text(&normalized)
         .chars()
-        .map(|ch| {
-            if matches!(ch, '\n' | '\r' | '\t') {
-                ' '
-            } else {
-                ch
-            }
-        })
+        .map(|ch| if matches!(ch, '\n' | '\t') { ' ' } else { ch })
         .collect::<String>()
         .trim()
         .to_string()
@@ -1394,20 +1407,36 @@ fn strip_duplicate_leading_title(title: &str, text: String) -> String {
     if title_trimmed.is_empty() {
         return text;
     }
-    if let Some(rest) = text
-        .strip_prefix(title_trimmed)
-        .map(str::trim_start)
-        .or_else(|| {
-            text.lines().next().and_then(|first| {
-                first
-                    .eq_ignore_ascii_case(title_trimmed)
-                    .then(|| text[first.len()..].trim_start())
+    // Preserve a prepended hero image marker line while checking the first text
+    // paragraph directly beneath it for a duplicated title.
+    let (leading_marker, body) = match text.split_once('\n') {
+        Some((first_line, after)) if parse_article_image_marker(first_line).is_some() => {
+            (Some(first_line), after.trim_start_matches('\n'))
+        }
+        _ => (None, text.as_str()),
+    };
+    let stripped =
+        body.strip_prefix(title_trimmed)
+            .filter(|rest| {
+                rest.is_empty()
+                    || rest.chars().next().is_some_and(|ch| {
+                        ch.is_whitespace() || matches!(ch, '\n' | ':' | '-' | '—')
+                    })
             })
-        })
-    {
-        return rest.to_string();
+            .map(str::trim_start)
+            .or_else(|| {
+                body.lines().next().and_then(|first| {
+                    first
+                        .trim()
+                        .eq_ignore_ascii_case(title_trimmed)
+                        .then(|| body[first.len()..].trim_start())
+                })
+            });
+    match (leading_marker, stripped) {
+        (Some(marker), Some(rest)) => format!("{marker}\n\n{rest}"),
+        (None, Some(rest)) => rest.to_string(),
+        _ => text,
     }
-    text
 }
 
 fn count_non_marker_chars(text: &str) -> usize {
@@ -1680,9 +1709,9 @@ pub fn comment_permalink_url(feed: Feed, story_short_id: &str, comment_short_id:
         return String::new();
     }
     match feed.source() {
-        // Stories always carry a concrete feed; the mixed feed never reaches
-        // permalink building because each merged story keeps its own source.
-        Some(Source::HackerNews) | None => {
+        // Stories always carry a concrete feed; mixed feeds have no single
+        // permalink origin.
+        Some(Source::HackerNews) => {
             format!("https://news.ycombinator.com/item?id={comment_short_id}")
         }
         Some(Source::Lobsters) => {
@@ -1691,7 +1720,7 @@ pub fn comment_permalink_url(feed: Feed, story_short_id: &str, comment_short_id:
             }
             format!("https://lobste.rs/s/{story_short_id}#c_{comment_short_id}")
         }
-        Some(Source::Rss) => String::new(),
+        Some(Source::Rss) | None => String::new(),
     }
 }
 
@@ -1881,6 +1910,11 @@ fn dns_worker_pool() -> &'static mpsc::SyncSender<DnsJob> {
                     let Ok(job) = job else {
                         break;
                     };
+                    // Skip zombie lookups whose `OffloadDnsFuture` was already
+                    // dropped on timeout so hung requests don't clog workers.
+                    if Arc::strong_count(&job.state) <= 1 {
+                        continue;
+                    }
                     let res = (job.host.as_str(), 0).to_socket_addrs().and_then(|iter| {
                         let addrs: Vec<SocketAddr> =
                             iter.filter(|sa| is_public_ip(sa.ip())).collect();
@@ -1979,6 +2013,7 @@ fn is_non_retryable_request_error(err: &reqwest::Error) -> bool {
         let msg = source.to_string().to_ascii_lowercase();
         if msg.contains("refusing ")
             || msg.contains("too many redirects")
+            || msg.contains("dns resolver pool saturated")
             || msg.contains("certificate")
             || msg.contains("invalid peer")
             || msg.contains("unknown issuer")
@@ -2609,16 +2644,24 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
         clean_name
     };
 
-    for (idx, item) in doc.select("item").iter().take(30).enumerate() {
+    for item in doc.select("item").iter().take(30) {
         let title = sanitize_single_line_text(&item.select("title").first().text());
         if title.is_empty() {
             continue;
         }
         let link = extract_rss_link(&item, base_url);
+        let guid = sanitize_single_line_text(&item.select("guid").first().text());
         let desc_raw = item.select("description").first().text();
         let desc = html_to_plain_text(truncate_utf8_prefix(&desc_raw, MAX_RSS_DESC_BYTES));
         let author = sanitize_single_line_text(&item.select("author").first().text());
-        let short_id = rss_story_id(&tag, &link, idx);
+        let stable_key = if !guid.is_empty() {
+            guid.as_str()
+        } else if !link.is_empty() {
+            link.as_str()
+        } else {
+            title.as_str()
+        };
+        let short_id = rss_story_id(&tag, stable_key);
         stories.push(Story {
             short_id,
             title,
@@ -2641,7 +2684,7 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
         return stories;
     }
 
-    for (idx, entry) in doc.select("entry").iter().take(30).enumerate() {
+    for entry in doc.select("entry").iter().take(30) {
         let title = sanitize_single_line_text(&entry.select("title").first().text());
         if title.is_empty() {
             continue;
@@ -2670,6 +2713,7 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
                 resolve_rss_url(&text, base_url)
             })
             .unwrap_or_default();
+        let atom_id = sanitize_single_line_text(&entry.select("id").first().text());
         let summary_raw = {
             let s = entry.select("summary").first().text();
             if s.trim().is_empty() {
@@ -2680,7 +2724,14 @@ pub fn parse_rss_or_atom_xml(xml: &str, feed_name: &str, base_url: &str) -> Vec<
         };
         let desc = html_to_plain_text(truncate_utf8_prefix(&summary_raw, MAX_RSS_DESC_BYTES));
         let author = sanitize_single_line_text(&entry.select("author name").first().text());
-        let short_id = rss_story_id(&tag, &link, idx);
+        let stable_key = if !atom_id.is_empty() {
+            atom_id.as_str()
+        } else if !link.is_empty() {
+            link.as_str()
+        } else {
+            title.as_str()
+        };
+        let short_id = rss_story_id(&tag, stable_key);
         stories.push(Story {
             short_id,
             title,
@@ -2743,13 +2794,17 @@ fn resolve_rss_url(raw: &str, base_url: &str) -> Option<String> {
     normalize_web_url(&resolved)
 }
 
-fn rss_story_id(tag: &str, link: &str, idx: usize) -> String {
+fn rss_story_id(tag: &str, stable_key: &str) -> String {
     let mut hash: u64 = 14695981039346656037;
-    for b in tag.bytes().chain(link.bytes()) {
+    for b in tag
+        .bytes()
+        .chain(std::iter::once(0u8))
+        .chain(stable_key.bytes())
+    {
         hash ^= u64::from(b);
         hash = hash.wrapping_mul(1099511628211);
     }
-    format!("{hash:016x}_{idx}")
+    format!("rss_{hash:016x}")
 }
 
 fn get_json_with_retry<T: DeserializeOwned>(url: &str) -> anyhow::Result<T> {
@@ -2840,11 +2895,16 @@ fn http_client() -> anyhow::Result<reqwest::blocking::Client> {
     let mut guard = HTTP_CLIENT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(ref client) = *guard {
-        return Ok(client.clone());
+    let gen = CONFIG_GENERATION.load(Ordering::SeqCst);
+    if let Some((cached_gen, ref client)) = *guard {
+        if cached_gen == gen {
+            return Ok(client.clone());
+        }
     }
     let client = build_http_client(false)?;
-    *guard = Some(client.clone());
+    if CONFIG_GENERATION.load(Ordering::SeqCst) == gen {
+        *guard = Some((gen, client.clone()));
+    }
     Ok(client)
 }
 
@@ -2852,11 +2912,16 @@ fn untrusted_http_client() -> anyhow::Result<reqwest::blocking::Client> {
     let mut guard = UNTRUSTED_HTTP_CLIENT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(ref client) = *guard {
-        return Ok(client.clone());
+    let gen = CONFIG_GENERATION.load(Ordering::SeqCst);
+    if let Some((cached_gen, ref client)) = *guard {
+        if cached_gen == gen {
+            return Ok(client.clone());
+        }
     }
     let client = build_http_client(true)?;
-    *guard = Some(client.clone());
+    if CONFIG_GENERATION.load(Ordering::SeqCst) == gen {
+        *guard = Some((gen, client.clone()));
+    }
     Ok(client)
 }
 
@@ -2884,21 +2949,27 @@ fn fetch_lobsters_story_detail(short_id: &str) -> anyhow::Result<StoryDetail> {
 }
 
 fn stories_feed_url(feed: Feed, page: u32) -> String {
-    if page <= 1 {
-        format!("https://lobste.rs/{}.json", feed.endpoint())
-    } else {
-        match feed {
-            // The mixed feed has no single Lobsters endpoint; fetching it
-            // never reaches this helper (see `fetch_stories`).
-            Feed::All | Feed::Rss => String::new(),
-            Feed::Hottest => format!("https://lobste.rs/page/{}.json", page),
-            Feed::Newest => format!("https://lobste.rs/newest/page/{}.json", page),
-            Feed::HnTop | Feed::HnNew | Feed::HnAsk | Feed::HnShow => {
-                format!(
-                    "https://hacker-news.firebaseio.com/v0/{}.json",
-                    feed.endpoint()
-                )
+    match feed {
+        Feed::All | Feed::Rss => String::new(),
+        Feed::Hottest => {
+            if page <= 1 {
+                String::from("https://lobste.rs/hottest.json")
+            } else {
+                format!("https://lobste.rs/page/{}.json", page)
             }
+        }
+        Feed::Newest => {
+            if page <= 1 {
+                String::from("https://lobste.rs/newest.json")
+            } else {
+                format!("https://lobste.rs/newest/page/{}.json", page)
+            }
+        }
+        Feed::HnTop | Feed::HnNew | Feed::HnAsk | Feed::HnShow => {
+            format!(
+                "https://hacker-news.firebaseio.com/v0/{}.json",
+                feed.endpoint()
+            )
         }
     }
 }
@@ -3300,8 +3371,11 @@ fn fetch_hn_item(id: u64) -> anyhow::Result<Option<HnItem>> {
     match get_json_with_retry::<Option<HnItem>>(&url) {
         Ok(item) => Ok(item),
         Err(err) => {
-            let msg = err.to_string().to_ascii_lowercase();
-            if msg.contains("404") || msg.contains("not found") {
+            let is_not_found = err
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status)
+                == Some(reqwest::StatusCode::NOT_FOUND);
+            if is_not_found {
                 Ok(None)
             } else {
                 Err(err)
@@ -3332,13 +3406,44 @@ fn fetch_hn_items_parallel(ids: &[u64]) -> Vec<anyhow::Result<Option<HnItem>>> {
     results
 }
 
+fn decode_html_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some(' '),
+        "ndash" => Some('–'),
+        "mdash" => Some('—'),
+        "hellip" => Some('…'),
+        "lsquo" => Some('‘'),
+        "rsquo" => Some('’'),
+        "ldquo" => Some('“'),
+        "rdquo" => Some('”'),
+        "copy" => Some('©'),
+        "reg" => Some('®'),
+        "trade" => Some('™'),
+        "bull" => Some('•'),
+        "middot" => Some('·'),
+        "times" => Some('×'),
+        "rarr" => Some('→'),
+        "larr" => Some('←'),
+        s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+            .ok()
+            .and_then(char::from_u32),
+        s if s.starts_with('#') => s[1..].parse::<u32>().ok().and_then(char::from_u32),
+        _ => None,
+    }
+}
+
 fn html_to_plain_text(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_tag = false;
     let mut in_pre = false;
     let mut prev_was_space = true;
     let mut tag_buf = String::new();
-    let mut chars = input.chars().peekable();
+    let mut chars = input.chars();
     while let Some(ch) = chars.next() {
         match ch {
             '<' => {
@@ -3347,59 +3452,90 @@ fn html_to_plain_text(input: &str) -> String {
             }
             '>' if in_tag => {
                 in_tag = false;
-                let tag_lower = tag_buf.to_ascii_lowercase();
-                if tag_lower == "p" || tag_lower == "/p" {
-                    if !prev_was_space {
-                        out.push('\n');
+                let tag_token = tag_buf
+                    .split_ascii_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase();
+                match tag_token.as_str() {
+                    "p" | "/p" | "blockquote" | "/blockquote" => {
+                        if !out.is_empty() && !out.ends_with("\n\n") {
+                            if !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push('\n');
+                        }
                         prev_was_space = true;
                     }
-                    if !prev_was_space || out.ends_with('\n') {
-                        out.push('\n');
+                    "br" | "div" | "/div" => {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        prev_was_space = true;
                     }
-                } else if tag_lower == "br" || tag_lower == "br/" {
-                    out.push('\n');
-                    prev_was_space = true;
-                } else if tag_lower == "pre" {
-                    in_pre = true;
-                    if !prev_was_space {
-                        out.push('\n');
+                    "li" => {
+                        if !out.is_empty() && !out.ends_with('\n') {
+                            out.push('\n');
+                        }
+                        out.push_str("• ");
+                        prev_was_space = true;
                     }
-                    out.push('\n');
-                    prev_was_space = true;
-                } else if tag_lower == "/pre" {
-                    in_pre = false;
-                    if !prev_was_space {
-                        out.push('\n');
+                    "pre" => {
+                        in_pre = true;
+                        if !out.is_empty() && !out.ends_with("\n\n") {
+                            if !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push('\n');
+                        }
+                        prev_was_space = true;
                     }
-                    out.push('\n');
-                    prev_was_space = true;
+                    "/pre" => {
+                        in_pre = false;
+                        if !out.is_empty() && !out.ends_with("\n\n") {
+                            if !out.ends_with('\n') {
+                                out.push('\n');
+                            }
+                            out.push('\n');
+                        }
+                        prev_was_space = true;
+                    }
+                    _ => {}
                 }
             }
             '&' if !in_tag => {
+                let mut lookahead = chars.clone();
                 let mut entity = String::new();
-                for next in chars.by_ref() {
-                    entity.push(next);
-                    if next == ';' || entity.len() > 10 {
+                let mut terminated = false;
+                for next in lookahead.by_ref() {
+                    if next == ';' {
+                        terminated = true;
                         break;
                     }
-                }
-                let resolved = match entity.as_str() {
-                    "amp;" => "&",
-                    "lt;" => "<",
-                    "gt;" => ">",
-                    "quot;" => "\"",
-                    "#x27;" | "#39;" => "'",
-                    _ => " ",
-                };
-                if resolved == " " {
-                    if !prev_was_space {
-                        out.push(' ');
-                        prev_was_space = true;
+                    if next.is_whitespace() || matches!(next, '<' | '&') || entity.len() >= 12 {
+                        break;
                     }
-                } else {
-                    out.push_str(resolved);
-                    prev_was_space = false;
+                    entity.push(next);
                 }
+                if terminated {
+                    if let Some(decoded) = decode_html_entity(&entity) {
+                        chars = lookahead;
+                        if decoded == ' ' && !in_pre {
+                            if !prev_was_space {
+                                out.push(' ');
+                                prev_was_space = true;
+                            }
+                        } else {
+                            out.push(decoded);
+                            prev_was_space = decoded == '\n';
+                        }
+                        continue;
+                    }
+                }
+                // Bare '&' or unknown entity: preserve literally without swallowing text.
+                out.push('&');
+                prev_was_space = false;
             }
             _ if !in_tag => {
                 if in_pre {
@@ -3421,12 +3557,8 @@ fn html_to_plain_text(input: &str) -> String {
             _ => {}
         }
     }
-    // Trim trailing whitespace and strip any terminal control / Bidi spoofing characters
-    let mut cleaned = sanitize_terminal_text(&out);
-    while cleaned.ends_with(' ') || cleaned.ends_with('\n') {
-        cleaned.pop();
-    }
-    cleaned
+    // Trim leading/trailing whitespace and strip any terminal control / Bidi spoofing characters.
+    sanitize_terminal_text(&out).trim().to_string()
 }
 
 #[cfg(test)]
@@ -4095,5 +4227,67 @@ mod tests {
         super::set_custom_rss_feeds(many);
         assert_eq!(super::custom_rss_feeds().len(), super::MAX_CUSTOM_RSS_FEEDS);
         super::set_custom_rss_feeds(Vec::new());
+    }
+
+    #[test]
+    fn html_to_plain_text_decodes_hn_urls_and_preserves_bare_ampersands() {
+        let hn_html =
+            "Check https:&#x2F;&#x2F;example.com&#x2F;foo&#x2F;bar and R&D &amp; QA &mdash; &#x27;ok&#x27;";
+        let plain = super::html_to_plain_text(hn_html);
+        assert_eq!(
+            plain,
+            "Check https://example.com/foo/bar and R&D & QA — 'ok'"
+        );
+        let links = super::extract_web_urls(&plain);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://example.com/foo/bar");
+
+        assert_eq!(super::html_to_plain_text("a & b"), "a & b");
+        assert_eq!(
+            super::html_to_plain_text("<p>first</p><p>second</p>"),
+            "first\n\nsecond"
+        );
+    }
+
+    #[test]
+    fn rss_story_id_stays_stable_when_new_items_are_prepended() {
+        let feed_v1 = r#"<rss><channel>
+            <item><title>Older Post</title><link>https://example.com/older</link></item>
+        </channel></rss>"#;
+        let feed_v2 = r#"<rss><channel>
+            <item><title>Newer Post</title><link>https://example.com/newer</link></item>
+            <item><title>Older Post</title><link>https://example.com/older</link></item>
+        </channel></rss>"#;
+        let v1 = super::parse_rss_or_atom_xml(feed_v1, "blog", "https://example.com/rss");
+        let v2 = super::parse_rss_or_atom_xml(feed_v2, "blog", "https://example.com/rss");
+        assert_eq!(v1[0].short_id, v2[1].short_id);
+        assert_ne!(v2[0].short_id, v2[1].short_id);
+    }
+
+    #[test]
+    fn strip_title_boundaries_hero_markers_and_misc_api_invariants() {
+        // Must not strip a word prefix.
+        assert_eq!(
+            super::strip_duplicate_leading_title("Foo", "FooBar is great".to_string()),
+            "FooBar is great"
+        );
+        // Must strip duplicate title directly below a prepended hero marker.
+        assert_eq!(
+            super::strip_duplicate_leading_title(
+                "My Title",
+                "[[PINCER_IMG:0]]\n\nMy Title\n\nBody text".to_string()
+            ),
+            "[[PINCER_IMG:0]]\n\nBody text"
+        );
+        // Carriage returns collapse to spaces instead of gluing words together.
+        assert_eq!(
+            super::sanitize_single_line_text("line1\rline2"),
+            "line1 line2"
+        );
+        // Mixed feed has no single permalink origin; virtual feeds have no single URL.
+        assert!(comment_permalink_url(Feed::All, "1", "2").is_empty());
+        assert!(stories_feed_url(Feed::All, 1).is_empty());
+        assert!(stories_feed_url(Feed::Rss, 1).is_empty());
+        assert!(stories_feed_url(Feed::HnTop, 1).starts_with("https://hacker-news.firebaseio.com/"));
     }
 }

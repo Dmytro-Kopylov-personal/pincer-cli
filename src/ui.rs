@@ -1,5 +1,5 @@
 use crate::api::{Feed, Source, TAB_FEEDS};
-use crate::app::{App, ArticleDisplayRow, ArticleImageState, NavMode, View};
+use crate::app::{App, ArticleDisplayRow, ArticleImageState, NavMode, StatusLevel, View};
 use crate::config::{ListDensity, Theme};
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
@@ -86,7 +86,7 @@ impl Palette {
                 banner_fg: Color::Black,
                 ribbon_bg: Color::Black,
                 ribbon_fg: Color::White,
-                chip_fg: Color::White,
+                chip_fg: Color::Black,
                 overlay_bg: Color::Black,
                 keycap_fg: Color::Yellow,
                 rails: [
@@ -356,7 +356,7 @@ impl Palette {
             // scheme follows the terminal's own palette.
             Theme::Ansi => Self {
                 text: Color::Reset,
-                muted: Color::DarkGray,
+                muted: Color::Gray,
                 border: Color::DarkGray,
                 accent: Color::Cyan,
                 warning: Color::Yellow,
@@ -364,7 +364,7 @@ impl Palette {
                 success: Color::Green,
                 saved: Color::Magenta,
                 link: Color::Blue,
-                quote: Color::DarkGray,
+                quote: Color::Gray,
                 code_fg: Color::Yellow,
                 code_bg: Color::Black,
                 selected_bg: Color::DarkGray,
@@ -935,6 +935,7 @@ fn draw_list_pane(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
             "No stories available. Press r to refresh.".to_string()
         };
         let empty = Paragraph::new(msg)
+            .wrap(Wrap { trim: false })
             .style(Style::default().fg(palette.muted))
             .block(rounded_block(palette).title(title_line));
         f.render_widget(empty, area);
@@ -1604,17 +1605,13 @@ fn draw_article(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     }
 
     let viewport_len = area.height.saturating_sub(2).max(1) as usize;
-    // Estimate whether scrollbar will be needed based on usable width first.
-    let raw_inner_width = area.width.saturating_sub(2).max(1) as usize;
-    let initial_read_width = raw_inner_width.clamp(1, MAX_ARTICLE_READ_WIDTH);
-    app.ensure_article_lines(initial_read_width);
-    let scrollbar_visible = app.article_lines_len() > viewport_len;
-    let usable_width = area
-        .width
-        .saturating_sub(2 + if scrollbar_visible { 1 } else { 0 })
-        .max(1) as usize;
+    // Always reserve 1 column for the scrollbar gutter so `read_width` stays
+    // stable across frames and never double-wraps text or double-encodes
+    // inline images at widths <= 88.
+    let usable_width = area.width.saturating_sub(3).max(1) as usize;
     let read_width = usable_width.clamp(1, MAX_ARTICLE_READ_WIDTH);
     app.ensure_article_lines(read_width);
+    let scrollbar_visible = app.article_lines_len() > viewport_len;
     app.article_viewport = viewport_len;
     app.clamp_article_scroll();
 
@@ -2009,6 +2006,7 @@ fn draw_image_lightbox(f: &mut Frame, app: &mut App, palette: &Palette) {
                             .add_modifier(Modifier::UNDERLINED),
                     )),
                 ])
+                .wrap(Wrap { trim: false })
                 .style(Style::default().bg(palette.overlay_bg));
                 f.render_widget(info, img_slot);
             }
@@ -2036,6 +2034,7 @@ fn draw_image_lightbox(f: &mut Frame, app: &mut App, palette: &Palette) {
                     Style::default().fg(palette.muted),
                 )),
             ])
+            .wrap(Wrap { trim: false })
             .style(Style::default().bg(palette.overlay_bg));
             f.render_widget(msg, img_slot);
         }
@@ -2347,8 +2346,8 @@ fn style_rich_line(
 }
 
 /// Builds styled spans with case-insensitive occurrences of `query` highlighted.
-/// Works at character granularity so byte offsets never drift on Unicode
-/// case folding.
+/// Preserves multi-char Unicode lowercase expansions (e.g. `'İ'` → `"i\u{307}"`)
+/// while mapping matched slices back to original byte boundaries.
 fn highlight_matches_spans(
     line: &str,
     query: &str,
@@ -2359,38 +2358,46 @@ fn highlight_matches_spans(
     if query_chars.is_empty() || line.is_empty() {
         return vec![Span::styled(line.to_string(), base)];
     }
-    let indexed: Vec<(usize, char)> = line.char_indices().collect();
-    let lower: Vec<char> = indexed
-        .iter()
-        .map(|(_, ch)| ch.to_lowercase().next().unwrap_or(*ch))
-        .collect();
+    let mut lower: Vec<(char, usize, usize)> = Vec::with_capacity(line.len());
+    for (byte_start, ch) in line.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for lch in ch.to_lowercase() {
+            lower.push((lch, byte_start, byte_end));
+        }
+    }
 
     let mut spans: Vec<Span<'static>> = Vec::new();
-    let mut non_match_start: Option<usize> = None;
-    let mut index = 0;
-    while index < indexed.len() {
-        let is_match = index + query_chars.len() <= lower.len()
-            && lower[index..index + query_chars.len()] == query_chars[..];
+    let mut cursor_byte = 0usize;
+    let mut index = 0usize;
+    let qlen = query_chars.len();
+    while index + qlen <= lower.len() {
+        let on_start_boundary = index == 0 || lower[index].1 != lower[index - 1].1;
+        let is_match = on_start_boundary
+            && lower[index..index + qlen]
+                .iter()
+                .zip(query_chars.iter())
+                .all(|((ch, _, _), q)| ch == q);
         if is_match {
-            let start = indexed[index].0;
-            if let Some(nm_start) = non_match_start.take() {
-                spans.push(Span::styled(line[nm_start..start].to_string(), base));
+            let start = lower[index].1;
+            let end = lower[index + qlen - 1].2;
+            if start > cursor_byte {
+                spans.push(Span::styled(line[cursor_byte..start].to_string(), base));
             }
-            let end = indexed
-                .get(index + query_chars.len())
-                .map(|(byte, _)| *byte)
-                .unwrap_or(line.len());
             spans.push(Span::styled(line[start..end].to_string(), match_style));
-            index += query_chars.len();
-        } else {
-            if non_match_start.is_none() {
-                non_match_start = Some(indexed[index].0);
+            cursor_byte = end;
+            index += qlen;
+            while index < lower.len() && lower[index].1 < cursor_byte {
+                index += 1;
             }
+        } else {
             index += 1;
         }
     }
-    if let Some(nm_start) = non_match_start {
-        spans.push(Span::styled(line[nm_start..].to_string(), base));
+    if cursor_byte < line.len() {
+        spans.push(Span::styled(line[cursor_byte..].to_string(), base));
+    }
+    if spans.is_empty() {
+        spans.push(Span::styled(line.to_string(), base));
     }
     spans
 }
@@ -2472,6 +2479,7 @@ fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
             "No comments available for this story."
         };
         let empty = Paragraph::new(msg)
+            .wrap(Wrap { trim: false })
             .style(Style::default().fg(palette.muted))
             .block(rounded_block(palette).title(title_line));
         f.render_widget(empty, area);
@@ -2743,21 +2751,19 @@ fn build_keycap_spans<'a>(pairs: &[(&'a str, &'a str)], palette: &Palette) -> Ve
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
-    let status_lower = app.status.to_ascii_lowercase();
-    let is_error = status_lower.contains("error");
-    let is_loading = app.comments_loading
+    let is_error = matches!(app.status_level, StatusLevel::Error);
+    let is_warning = matches!(app.status_level, StatusLevel::Warning);
+    let is_loading = matches!(app.status_level, StatusLevel::Loading)
+        || app.comments_loading
         || app.stories_loading
         || app.article_loading
-        || app.status.starts_with("Loading");
-    let is_positive = status_lower.starts_with("saved ")
-        || status_lower.starts_with("copied ")
-        || status_lower.starts_with("theme:")
-        || status_lower.starts_with("list density:")
-        || status_lower.starts_with("split-pane")
-        || status_lower.starts_with("loaded ");
+        || app.global_search_loading;
+    let is_positive = matches!(app.status_level, StatusLevel::Success);
 
     let (state_prefix, state_color) = if is_error {
         ("[ERROR]", palette.hot)
+    } else if is_warning {
+        ("[WARN]", palette.warning)
     } else if is_loading {
         ("[LOADING]", palette.warning)
     } else {
@@ -2830,10 +2836,10 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
                 palette.score_style(s.score),
             ));
         } else {
-            line1_spans.push(Span::raw("              "));
+            line1_spans.push(Span::raw("            "));
         }
     } else {
-        line1_spans.push(Span::raw("              "));
+        line1_spans.push(Span::raw("            "));
     }
 
     let mut status_msg = app.status.trim().to_string();
@@ -2849,7 +2855,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
     }
     let msg_color = if is_error {
         palette.hot
-    } else if is_loading {
+    } else if is_warning || is_loading {
         palette.warning
     } else if is_positive {
         palette.success
@@ -2888,6 +2894,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
             ),
             Span::styled(action_hint, Style::default().fg(palette.muted)),
         ]
+    } else if app.is_help_visible() {
+        hint = "Recovery: Press ? or Esc to close help.".to_string();
+        build_keycap_spans(&[("? / esc", "=close help"), ("q", "=quit")], palette)
     } else if app.link_picker_open {
         build_keycap_spans(
             &[
@@ -2900,9 +2909,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
             palette,
         )
     } else {
-        if app.is_help_visible() {
-            hint = "Recovery: Press ? or Esc to close help.".to_string();
-        } else if app.comments_loading {
+        if app.comments_loading {
             hint = "Loading comments… wait or press Esc to return.".to_string();
         } else if app.stories_loading {
             hint = "Loading stories… please wait.".to_string();
@@ -3039,11 +3046,6 @@ fn draw_help_overlay(f: &mut Frame, app: &App, palette: &Palette) {
         .constraints([Constraint::Min(1), Constraint::Length(2)])
         .split(inner);
 
-    let cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(sections[0]);
-
     let left_lines = vec![
         help_section("Story List", palette),
         help_row("j/k, ↑/↓, wheel", "Move selection / scroll", palette),
@@ -3076,8 +3078,19 @@ fn draw_help_overlay(f: &mut Frame, app: &App, palette: &Palette) {
     ];
 
     let panel_style = Style::default().bg(palette.overlay_bg);
-    f.render_widget(Paragraph::new(left_lines).style(panel_style), cols[0]);
-    f.render_widget(Paragraph::new(right_lines).style(panel_style), cols[1]);
+    if sections[0].width >= 88 {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+            .split(sections[0]);
+        f.render_widget(Paragraph::new(left_lines).style(panel_style), cols[0]);
+        f.render_widget(Paragraph::new(right_lines).style(panel_style), cols[1]);
+    } else {
+        let mut combined = left_lines;
+        combined.push(Line::from(""));
+        combined.extend(right_lines);
+        f.render_widget(Paragraph::new(combined).style(panel_style), sections[0]);
+    }
 
     let footer_lines = vec![
         Line::from(Span::styled(
@@ -3125,4 +3138,95 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(popup_layout[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{draw, highlight_matches_spans, Palette};
+    use crate::api::{Feed, Story};
+    use crate::app::{App, StatusLevel};
+    use crate::config::Theme;
+    use ratatui::{
+        backend::TestBackend,
+        style::{Color, Style},
+        Terminal,
+    };
+
+    #[test]
+    fn highlight_matches_spans_handles_multichar_unicode_case_folding() {
+        let base = Style::default().fg(Color::White);
+        let hit = Style::default().fg(Color::Black).bg(Color::Yellow);
+
+        // Turkish dotted capital I ('İ') lowercases to 2 chars ("i\u{307}").
+        let spans = highlight_matches_spans("Hello İstanbul!", "İ", base, hit);
+        let matched: Vec<&str> = spans
+            .iter()
+            .filter(|s| s.style == hit)
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(matched, vec!["İ"]);
+
+        let reconstructed: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(reconstructed, "Hello İstanbul!");
+    }
+
+    #[test]
+    fn all_themes_and_high_contrast_keep_distinct_foreground_and_background() {
+        for high_contrast in [false, true] {
+            for theme in Theme::ALL {
+                let mut app = App::new();
+                app.theme = theme;
+                app.high_contrast = high_contrast;
+                let p = Palette::from_app(&app);
+                assert_ne!(
+                    p.chip_fg, p.warning,
+                    "chip_fg must contrast with warning ({theme:?}, hc={high_contrast})"
+                );
+                assert_ne!(
+                    p.chip_fg, p.accent,
+                    "chip_fg must contrast with accent ({theme:?}, hc={high_contrast})"
+                );
+                assert_ne!(
+                    p.muted, p.selected_bg,
+                    "muted must contrast with selected_bg ({theme:?}, hc={high_contrast})"
+                );
+                assert_ne!(
+                    p.quote, p.selected_bg,
+                    "quote must contrast with selected_bg ({theme:?}, hc={high_contrast})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn status_level_does_not_misclassify_error_query_as_error_state() {
+        let mut app = App::new();
+        app.stories = vec![Story {
+            short_id: "1".to_string(),
+            title: "Handling error cases".to_string(),
+            url: "https://example.com/1".to_string(),
+            score: 10,
+            comment_count: 2,
+            tags: vec!["rust".to_string()],
+            submitter_user: "alice".to_string(),
+            comments_url: "https://lobste.rs/s/1".to_string(),
+            description_plain: String::new(),
+            feed: Feed::Hottest,
+        }];
+        app.set_status(StatusLevel::Loading, "Searching HN for \"error\"...");
+
+        let backend = TestBackend::new(120, 24);
+        let mut term = Terminal::new(backend).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let mut text = String::new();
+        for y in 0..buf.area().height {
+            for x in 0..buf.area().width {
+                text.push_str(buf[(x, y)].symbol());
+            }
+            text.push('\n');
+        }
+        assert!(text.contains("[LOADING]"));
+        assert!(!text.contains("[ERROR]"));
+    }
 }

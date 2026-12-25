@@ -122,25 +122,37 @@ fn prune_cache_dir(dir: &Path, max_files: usize, max_total_bytes: u64) {
 #[derive(Debug, Clone)]
 pub struct CachedStories {
     pub stories: Vec<Story>,
-    cached_at: Instant,
+    loaded_at: Instant,
+    initial_age: Duration,
 }
 
 impl CachedStories {
     pub fn new(stories: Vec<Story>) -> Self {
+        Self::with_age(stories, Duration::ZERO)
+    }
+
+    /// Creates a cache entry that already had `initial_age` elapsed when loaded
+    /// from disk, avoiding clock-underflow panics on freshly booted systems.
+    pub fn with_age(stories: Vec<Story>, initial_age: Duration) -> Self {
         Self {
             stories,
-            cached_at: Instant::now(),
+            loaded_at: Instant::now(),
+            initial_age,
         }
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.initial_age.saturating_add(self.loaded_at.elapsed())
     }
 
     /// Fresh enough to serve without any background fetch.
     pub fn is_fresh(&self) -> bool {
-        self.cached_at.elapsed() < TTL_FRESH
+        self.elapsed() < TTL_FRESH
     }
 
     /// Too old: treat as cache miss, show loading.
     pub fn is_expired(&self) -> bool {
-        self.cached_at.elapsed() >= TTL_STALE_MAX
+        self.elapsed() >= TTL_STALE_MAX
     }
 }
 
@@ -180,13 +192,22 @@ fn comments_cache_path(feed: Feed, short_id: &str) -> anyhow::Result<PathBuf> {
 #[derive(Serialize, Deserialize)]
 struct SavedStories {
     stories: Vec<Story>,
+    #[serde(default)]
+    cached_at_unix_secs: Option<u64>,
 }
 
 pub fn save_stories_to_disk_bg(feed: Feed, page: u32, stories: Vec<Story>) {
     let Ok(path) = stories_cache_path(feed, page) else {
         return;
     };
-    let data = SavedStories { stories };
+    let cached_at_unix_secs = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
+    let data = SavedStories {
+        stories,
+        cached_at_unix_secs,
+    };
     let Ok(json) = serde_json::to_string(&data) else {
         return;
     };
@@ -212,7 +233,21 @@ pub fn load_stories_from_disk(feed: Feed, page: u32) -> Option<CachedStories> {
         }
         sanitize_story(story);
     }
-    Some(CachedStories::new(saved.stories))
+    let now = SystemTime::now();
+    let age = saved
+        .cached_at_unix_secs
+        .and_then(|secs| {
+            let saved_at = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(secs))?;
+            now.duration_since(saved_at).ok()
+        })
+        .or_else(|| {
+            fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|mtime| now.duration_since(mtime).ok())
+        })
+        .unwrap_or(TTL_STALE_MAX);
+    Some(CachedStories::with_age(saved.stories, age))
 }
 
 // ---------------------------------------------------------------------------
@@ -330,5 +365,21 @@ mod tests {
             super::MAX_RECENT_TEMP_FILES
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cached_stories_with_age_respects_fresh_and_expired_ttls() {
+        let fresh = super::CachedStories::with_age(Vec::new(), std::time::Duration::from_secs(5));
+        assert!(fresh.is_fresh());
+        assert!(!fresh.is_expired());
+
+        let stale = super::CachedStories::with_age(Vec::new(), std::time::Duration::from_secs(120));
+        assert!(!stale.is_fresh());
+        assert!(!stale.is_expired());
+
+        let expired =
+            super::CachedStories::with_age(Vec::new(), std::time::Duration::from_secs(600));
+        assert!(!expired.is_fresh());
+        assert!(expired.is_expired());
     }
 }

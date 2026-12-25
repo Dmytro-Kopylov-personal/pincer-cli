@@ -9,7 +9,8 @@ use crossterm::{
 };
 use pincer_cli::api;
 use pincer_cli::app::{
-    osc52_clipboard_sequence, App, NavMode, View, INLINE_IMAGE_MAX_COLS, INLINE_IMAGE_MAX_ROWS,
+    osc52_clipboard_sequence, App, NavMode, StatusLevel, View, INLINE_IMAGE_MAX_COLS,
+    INLINE_IMAGE_MAX_ROWS,
 };
 use pincer_cli::cache;
 use pincer_cli::config::{self, ListDensity};
@@ -99,6 +100,7 @@ const ALL_FEEDS: [api::Feed; 4] = [
 ];
 
 struct CommentsLoadResult {
+    request_id: u64,
     feed: api::Feed,
     short_id: String,
     stage: CommentsLoadStage,
@@ -129,6 +131,7 @@ struct StoriesPrefetchResult {
 }
 
 struct ArticleLoadResult {
+    request_id: u64,
     feed: api::Feed,
     short_id: String,
     result: Result<api::ArticleText, String>,
@@ -136,6 +139,7 @@ struct ArticleLoadResult {
 }
 
 struct ArticleImageLoadResult {
+    request_id: u64,
     feed: api::Feed,
     short_id: String,
     image_idx: usize,
@@ -144,6 +148,7 @@ struct ArticleImageLoadResult {
 }
 
 struct GlobalSearchResult {
+    request_id: u64,
     query: String,
     result: Result<Vec<api::Story>, String>,
 }
@@ -208,10 +213,10 @@ fn main() -> Result<()> {
     let loaded_config = match config::load_config() {
         Ok(cfg) => cfg,
         Err(e) => {
-            app.status = format!(
+            app.push_startup_warning(format!(
                 "Config load warning: {}",
                 api::sanitize_single_line_text(&e.to_string())
-            );
+            ));
             None
         }
     };
@@ -273,31 +278,19 @@ fn main() -> Result<()> {
                 recent_story_keys.truncate(10);
                 app.load_read_history(saved.read_stories);
                 app.load_bookmarks(saved.bookmarks);
-                if loaded_config
-                    .as_ref()
-                    .and_then(|c| c.ui.as_ref())
-                    .and_then(|u| u.density)
-                    .is_none()
-                    && std::env::var("PINCER_DENSITY").is_err()
-                {
+                if !settings.density_explicit {
                     app.list_density = saved.list_density;
                 }
-                if loaded_config
-                    .as_ref()
-                    .and_then(|c| c.ui.as_ref())
-                    .and_then(|u| u.split_pane)
-                    .is_none()
-                    && std::env::var("PINCER_SPLIT_PANE").is_err()
-                {
+                if !settings.split_pane_explicit {
                     app.split_pane = saved.split_pane;
                 }
             }
             Ok(None) => {}
             Err(e) => {
-                app.status = format!(
+                app.push_startup_warning(format!(
                     "State load warning: {}",
                     api::sanitize_single_line_text(&e.to_string())
-                );
+                ));
             }
         }
         // Preload recently viewed comments from disk.
@@ -387,7 +380,7 @@ fn run(
         api::Feed::HnNew,
     ] {
         if let Some(disk) = cache::load_stories_from_disk(feed, 1) {
-            app.cache_stories(feed, 1, &disk.stories);
+            app.cache_stories_entry(feed, 1, disk);
         }
         app.seed_feed_state(feed);
     }
@@ -398,6 +391,10 @@ fn run(
         true,
         settings.prefetch_max_pages,
     );
+    if !app.startup_warnings.is_empty() {
+        let joined = app.startup_warnings.join(" | ");
+        app.set_status(StatusLevel::Warning, joined);
+    }
     // Background preload: start fetching all feeds' subsequent pages so
     // Tab is instant and scroll-triggered lookahead finds them cached.
     // For the current feed, pages 1-4 are already loading via
@@ -449,6 +446,7 @@ fn run(
         // Silent keepalive: re-fetch current page every 60s while not loading
         if app.nav_mode != NavMode::Infinite
             && !app.bookmarks_view
+            && !app.global_search_view
             && !app.stories_loading
             && !app.stories.is_empty()
             && last_keepalive.elapsed() > Duration::from_secs(60)
@@ -668,6 +666,12 @@ fn run(
                     }
                 }
                 Event::Mouse(mouse) => {
+                    let mutates_state = matches!(
+                        mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left)
+                            | MouseEventKind::ScrollUp
+                            | MouseEventKind::ScrollDown
+                    );
                     handle_mouse(
                         app,
                         mouse,
@@ -678,6 +682,9 @@ fn run(
                         &image_tx,
                         settings,
                     );
+                    if mutates_state {
+                        state_dirty = true;
+                    }
                     if app.needs_more_stories() {
                         app.page = app.page.saturating_add(1);
                         refresh_stories(
@@ -690,7 +697,7 @@ fn run(
                     }
                 }
                 Event::Paste(text) => {
-                    if app.is_search_mode() {
+                    if app.is_search_mode() && !app.is_help_visible() {
                         let cleaned = api::sanitize_single_line_text(&text);
                         let current_chars = app.search_input.chars().count();
                         let remaining = MAX_SEARCH_INPUT_CHARS.saturating_sub(current_chars);
@@ -987,11 +994,18 @@ fn handle_key(
         KeyAction::Refresh => {
             if matches!(app.current_view(), View::List) {
                 if app.bookmarks_view {
-                    app.status =
-                        String::from("Bookmarks are stored locally; press B to return to the feed");
+                    app.set_status(
+                        StatusLevel::Info,
+                        "Bookmarks are stored locally; press B to return to the feed",
+                    );
+                } else if app.global_search_view {
+                    if let Some(query) = app.global_search_query.clone() {
+                        app.global_search_loading = false;
+                        start_global_hn_search(app, query, search_tx);
+                    }
                 } else if app.stories_loading {
                     app.pending_refresh = true;
-                    app.status = String::from("Refresh queued…");
+                    app.set_status(StatusLevel::Loading, "Refresh queued…");
                 } else {
                     if app.nav_mode == NavMode::Infinite {
                         app.reset_stories();
@@ -1227,13 +1241,15 @@ fn apply_comments_load_results(app: &mut App, comments_rx: &Receiver<CommentsLoa
         match comments_rx.try_recv() {
             Ok(loaded) => {
                 let CommentsLoadResult {
+                    request_id,
                     feed,
                     short_id,
                     stage,
                     result,
                     elapsed_ms,
                 } = loaded;
-                let is_current = app.pending_comment_feed == Some(feed)
+                let is_current = request_id == app.pending_comments_request_id
+                    && app.pending_comment_feed == Some(feed)
                     && app.pending_comment_story_id.as_deref() == Some(short_id.as_str());
                 match (is_current, stage, result) {
                     // Cancelled load (user pressed Esc): still cache the final
@@ -1260,9 +1276,12 @@ fn apply_comments_load_results(app: &mut App, comments_rx: &Receiver<CommentsLoa
                     (true, CommentsLoadStage::Final, Err(error_message)) => {
                         latest_partial = None;
                         app.clear_comments_loading();
-                        app.status = format!(
-                            "Error fetching comments: {}",
-                            api::sanitize_single_line_text(&error_message)
+                        app.set_status(
+                            StatusLevel::Error,
+                            format!(
+                                "Error fetching comments: {}",
+                                api::sanitize_single_line_text(&error_message)
+                            ),
                         );
                     }
                     _ => {}
@@ -1324,6 +1343,7 @@ fn refresh_stories(
         };
 
         let mut served_from_cache = false;
+        let mut cached_pages_served = 0u32;
         let mut all_fresh = true;
         for offset in 0..pages_to_check {
             let page = app.page.saturating_add(offset);
@@ -1335,19 +1355,25 @@ fn refresh_stories(
                     app.append_stories(cached.stories);
                 } else {
                     app.stories = cached.stories;
-                    if !app.bookmarks_view {
+                    if !app.bookmarks_view && !app.global_search_view {
                         app.selected = 0;
                     }
                     app.page = page;
                 }
                 served_from_cache = true;
+                cached_pages_served += 1;
             } else {
                 all_fresh = false;
                 break;
             }
         }
         if served_from_cache {
-            app.status = format!("Loaded {} stories (cached)", app.stories.len());
+            if !app.bookmarks_view && !app.global_search_view {
+                app.set_status(
+                    StatusLevel::Success,
+                    format!("Loaded {} stories (cached)", app.stories.len()),
+                );
+            }
             if all_fresh {
                 let next_page = if app.nav_mode == NavMode::Infinite {
                     app.page.saturating_add(pages_to_check)
@@ -1361,6 +1387,11 @@ fn refresh_stories(
                 return;
             }
         }
+        if cached_pages_served < pages_to_check {
+            // In Infinite mode when only page 1 was cached on disk, fetch the
+            // remaining initial pages in the foreground so pages 2..4 render.
+            app.background_refreshing = false;
+        }
     }
 
     if app.stories_loading && count == 1 {
@@ -1368,7 +1399,7 @@ fn refresh_stories(
         return;
     }
 
-    let had_cache = use_cache && app.cached_stories(app.feed, app.page).is_some();
+    let had_cache = use_cache && count == 1 && app.cached_stories(app.feed, app.page).is_some();
     if had_cache && app.background_refreshing {
         return;
     }
@@ -1400,13 +1431,23 @@ fn refresh_stories(
             // Batch: fetch all pages — use the batch API (HN fetches IDs once)
             let results = api::fetch_stories_batch(feed, start_page, count);
             let total = results.len();
-            let mut had_data = false;
+            if total == 0 {
+                let _ = sender.send(StoriesLoadResult {
+                    request_id,
+                    feed,
+                    requested_page: start_page,
+                    resolved_page: start_page,
+                    fell_back_to_first_page: false,
+                    result: Ok(Vec::new()),
+                    batch_complete: true,
+                });
+                return;
+            }
             for (i, result) in results.into_iter().enumerate() {
                 let page = start_page.saturating_add(i as u32);
                 let is_last = i + 1 == total;
                 match result {
                     Ok(stories) => {
-                        had_data = true;
                         let _ = sender.send(StoriesLoadResult {
                             request_id,
                             feed,
@@ -1418,17 +1459,17 @@ fn refresh_stories(
                         });
                     }
                     Err(e) => {
-                        if !had_data {
-                            let _ = sender.send(StoriesLoadResult {
-                                request_id,
-                                feed,
-                                requested_page: start_page,
-                                resolved_page: page,
-                                fell_back_to_first_page: false,
-                                result: Err(e.to_string()),
-                                batch_complete: true,
-                            });
-                        }
+                        // Always send `batch_complete: true` on early abort so
+                        // `stories_loading` never hangs indefinitely.
+                        let _ = sender.send(StoriesLoadResult {
+                            request_id,
+                            feed,
+                            requested_page: start_page,
+                            resolved_page: page,
+                            fell_back_to_first_page: false,
+                            result: Err(e.to_string()),
+                            batch_complete: true,
+                        });
                         break;
                     }
                 }
@@ -1438,8 +1479,11 @@ fn refresh_stories(
 }
 
 fn should_fallback_to_first_page(error: &anyhow::Error) -> bool {
+    if let Some(req_err) = error.downcast_ref::<reqwest::Error>() {
+        return req_err.status() == Some(reqwest::StatusCode::NOT_FOUND);
+    }
     let message = error.to_string().to_ascii_lowercase();
-    message.contains("404") || message.contains("not found")
+    message.contains("not found")
 }
 
 fn fetch_stories_with_fallback(
@@ -1512,7 +1556,7 @@ fn apply_stories_load_results(
                         } else {
                             app.page = loaded.resolved_page;
                             app.stories = stories;
-                            if !app.bookmarks_view {
+                            if !app.bookmarks_view && !app.global_search_view {
                                 app.selected = 0;
                             }
                             let count = prefetch_max_pages.saturating_sub(2).saturating_add(1);
@@ -1522,22 +1566,36 @@ fn apply_stories_load_results(
                                     ensure_feed_prefetch(app, feed, prefetch_tx, 1, 1);
                                 }
                             }
-                            if loaded.fell_back_to_first_page {
-                                app.status = format!(
-                                    "Page {} unavailable; loaded page 1 ({} stories)",
-                                    loaded.requested_page,
-                                    app.stories.len()
-                                );
-                            } else {
-                                app.status = format!("Loaded {} stories", app.stories.len());
+                            if !app.bookmarks_view && !app.global_search_view {
+                                if loaded.fell_back_to_first_page {
+                                    app.set_status(
+                                        StatusLevel::Info,
+                                        format!(
+                                            "Page {} unavailable; loaded page 1 ({} stories)",
+                                            loaded.requested_page,
+                                            app.stories.len()
+                                        ),
+                                    );
+                                } else {
+                                    app.set_status(
+                                        StatusLevel::Success,
+                                        format!("Loaded {} stories", app.stories.len()),
+                                    );
+                                }
                             }
                         }
                     }
                     Err(error_message) => {
-                        if app.nav_mode != NavMode::Infinite {
-                            app.status = format!(
-                                "Error fetching stories: {}",
-                                api::sanitize_single_line_text(&error_message)
+                        if app.nav_mode != NavMode::Infinite
+                            && !app.bookmarks_view
+                            && !app.global_search_view
+                        {
+                            app.set_status(
+                                StatusLevel::Error,
+                                format!(
+                                    "Error fetching stories: {}",
+                                    api::sanitize_single_line_text(&error_message)
+                                ),
                             );
                         }
                     }
@@ -1753,11 +1811,13 @@ fn open_article_for_story(
     }
 
     app.begin_article_fetch(url.clone());
+    let request_id = app.allocate_article_request_id();
     let sender = article_tx.clone();
     thread::spawn(move || {
         let started = Instant::now();
         let result = api::fetch_article(&url).map_err(|e| e.to_string());
         let _ = sender.send(ArticleLoadResult {
+            request_id,
             feed,
             short_id,
             result,
@@ -1773,6 +1833,7 @@ fn start_article_image_fetches(app: &mut App, image_tx: &Sender<ArticleImageLoad
     let Some(short_id) = app.article_story_short_id.clone() else {
         return;
     };
+    let request_id = app.pending_article_request_id;
     let picker = app.ensure_image_picker();
     let total = app.article_images.len();
     for idx in 0..total {
@@ -1811,6 +1872,7 @@ fn start_article_image_fetches(app: &mut App, image_tx: &Sender<ArticleImageLoad
                 })
                 .map_err(|e| e.to_string());
             let _ = sender.send(ArticleImageLoadResult {
+                request_id,
                 feed,
                 short_id: story_id,
                 image_idx: idx,
@@ -1830,9 +1892,10 @@ fn apply_article_load_results(
         match article_rx.try_recv() {
             Ok(loaded) => {
                 // Only apply UI updates when the user is still waiting on this
-                // exact article in Article view; if they pressed Esc, silently
-                // cache successful fetches without yanking them back.
-                let is_current = matches!(app.current_view(), View::Article)
+                // exact article request; if they pressed Esc or refreshed,
+                // silently cache successful fetches without touching UI state.
+                let is_current = loaded.request_id == app.pending_article_request_id
+                    && matches!(app.current_view(), View::Article)
                     && app.article_loading
                     && app.article_story_feed == Some(loaded.feed)
                     && app.article_story_short_id.as_deref() == Some(loaded.short_id.as_str());
@@ -1856,7 +1919,7 @@ fn apply_article_load_results(
                         if img_count > 0 && app.images_enabled {
                             start_article_image_fetches(app, image_tx);
                         }
-                        app.status = if img_count > 0 {
+                        let msg = if img_count > 0 {
                             format!(
                                 "Loaded article in {}ms ({img_count} images, i=lightbox)",
                                 loaded.elapsed_ms
@@ -1864,6 +1927,7 @@ fn apply_article_load_results(
                         } else {
                             format!("Loaded article in {}ms", loaded.elapsed_ms)
                         };
+                        app.set_status(StatusLevel::Success, msg);
                     }
                     Err(error_message) => {
                         app.fail_article(format!("Error loading article: {error_message}"));
@@ -1882,7 +1946,8 @@ fn apply_article_image_results(app: &mut App, image_rx: &Receiver<ArticleImageLo
             Ok(loaded) => {
                 // Cache decoded images even if the user left the article, so
                 // reopening the story displays images immediately.
-                let is_current = app.article_story_feed == Some(loaded.feed)
+                let is_current = loaded.request_id == app.pending_article_request_id
+                    && app.article_story_feed == Some(loaded.feed)
                     && app.article_story_short_id.as_deref() == Some(loaded.short_id.as_str());
                 match loaded.result {
                     Ok((decoded, inline, cols)) => {
@@ -1978,6 +2043,7 @@ fn open_comments_for_story(
 
     app.begin_comments_loading(feed, short_id.clone(), loading_title);
     app.comments_expected_total = expected_comments;
+    let request_id = app.allocate_comments_request_id();
     let sender = comments_tx.clone();
     thread::spawn(move || {
         let started = Instant::now();
@@ -1989,6 +2055,7 @@ fn open_comments_for_story(
                 settings.hn_progressive_step_comments,
                 |partial| {
                     let _ = sender.send(CommentsLoadResult {
+                        request_id,
                         feed,
                         short_id: short_id.clone(),
                         stage: CommentsLoadStage::Partial,
@@ -2000,6 +2067,7 @@ fn open_comments_for_story(
             .map_err(|e| e.to_string());
 
             let _ = sender.send(CommentsLoadResult {
+                request_id,
                 feed,
                 short_id,
                 stage: CommentsLoadStage::Final,
@@ -2011,6 +2079,7 @@ fn open_comments_for_story(
 
         let final_result = api::fetch_story_detail(feed, &short_id).map_err(|e| e.to_string());
         let _ = sender.send(CommentsLoadResult {
+            request_id,
             feed,
             short_id,
             stage: CommentsLoadStage::Final,
@@ -2315,15 +2384,23 @@ fn start_global_hn_search(app: &mut App, query: String, search_tx: &Sender<Globa
         return;
     }
     app.begin_global_search_fetch(query.clone());
+    let request_id = app.allocate_search_request_id();
     let sender = search_tx.clone();
     thread::spawn(move || {
         let result = api::search_hn_algolia(&query).map_err(|e| e.to_string());
-        let _ = sender.send(GlobalSearchResult { query, result });
+        let _ = sender.send(GlobalSearchResult {
+            request_id,
+            query,
+            result,
+        });
     });
 }
 
 fn apply_global_search_results(app: &mut App, search_rx: &Receiver<GlobalSearchResult>) {
     while let Ok(done) = search_rx.try_recv() {
+        if done.request_id != app.pending_search_request_id {
+            continue;
+        }
         match done.result {
             Ok(stories) => app.apply_global_search_results(done.query, stories),
             Err(err) => app.fail_global_search(done.query, err),

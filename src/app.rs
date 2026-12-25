@@ -28,6 +28,16 @@ const INFINITE_SCROLL_LOOKAHEAD: usize = 15;
 /// Upper bound for persisted read history so state.json cannot grow forever.
 const READ_HISTORY_CAPACITY: usize = 2_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StatusLevel {
+    #[default]
+    Info,
+    Loading,
+    Success,
+    Warning,
+    Error,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
     List,
@@ -290,6 +300,13 @@ pub struct App {
     pub last_comments_load_ms: Option<u128>,
     pub story_detail_title: String,
     pub status: String,
+    pub status_level: StatusLevel,
+    /// Startup config/state warnings collected before the initial render so
+    /// the first feed fetch does not wipe them before frame 1.
+    pub startup_warnings: Vec<String>,
+    pub pending_comments_request_id: u64,
+    pub pending_article_request_id: u64,
+    pub pending_search_request_id: u64,
     pub high_contrast: bool,
     pub theme: Theme,
     pub list_density: ListDensity,
@@ -389,6 +406,11 @@ impl App {
             last_comments_load_ms: None,
             story_detail_title: String::new(),
             status: String::from("Loading..."),
+            status_level: StatusLevel::Loading,
+            startup_warnings: Vec::new(),
+            pending_comments_request_id: 0,
+            pending_article_request_id: 0,
+            pending_search_request_id: 0,
             high_contrast: false,
             theme: Theme::default(),
             list_density: ListDensity::default(),
@@ -558,7 +580,39 @@ impl App {
         self.needs_redraw = true;
     }
 
+    pub fn set_status(&mut self, level: StatusLevel, text: impl Into<String>) {
+        self.status = text.into();
+        self.status_level = level;
+        self.needs_redraw = true;
+    }
+
+    pub fn push_startup_warning(&mut self, warning: impl Into<String>) {
+        let msg = warning.into();
+        self.status = msg.clone();
+        self.status_level = StatusLevel::Warning;
+        self.startup_warnings.push(msg);
+        self.needs_redraw = true;
+    }
+
+    pub fn allocate_comments_request_id(&mut self) -> u64 {
+        self.pending_comments_request_id = self.pending_comments_request_id.saturating_add(1);
+        self.pending_comments_request_id
+    }
+
+    pub fn allocate_article_request_id(&mut self) -> u64 {
+        self.pending_article_request_id = self.pending_article_request_id.saturating_add(1);
+        self.pending_article_request_id
+    }
+
+    pub fn allocate_search_request_id(&mut self) -> u64 {
+        self.pending_search_request_id = self.pending_search_request_id.saturating_add(1);
+        self.pending_search_request_id
+    }
+
     pub fn begin_global_search_fetch(&mut self, query: String) {
+        if !self.global_search_view && !self.bookmarks_view {
+            self.feed_selected = self.selected;
+        }
         self.flow = AppFlowState::List;
         self.bookmarks_view = false;
         self.global_search_view = true;
@@ -568,8 +622,10 @@ impl App {
         self.list_search_query = None;
         self.selected = 0;
         self.preview_scroll = 0;
-        self.status = format!("Searching HN for \"{query}\"...");
-        self.needs_redraw = true;
+        self.set_status(
+            StatusLevel::Loading,
+            format!("Searching HN for \"{query}\"..."),
+        );
     }
 
     pub fn apply_global_search_results(&mut self, query: String, stories: Vec<Story>) {
@@ -581,8 +637,10 @@ impl App {
         self.global_search_results = stories;
         self.selected = 0;
         self.preview_scroll = 0;
-        self.status = format!("HN search \"{query}\": {count} stories");
-        self.needs_redraw = true;
+        self.set_status(
+            StatusLevel::Success,
+            format!("HN search \"{query}\": {count} stories"),
+        );
     }
 
     pub fn fail_global_search(&mut self, query: String, err: String) {
@@ -590,15 +648,18 @@ impl App {
             return;
         }
         self.global_search_loading = false;
-        self.status = format!("Error searching HN: {}", sanitize_single_line_text(&err));
-        self.needs_redraw = true;
+        self.set_status(
+            StatusLevel::Error,
+            format!("Error searching HN: {}", sanitize_single_line_text(&err)),
+        );
     }
 
     pub fn leave_global_search_view(&mut self) {
         if self.global_search_view {
             self.global_search_view = false;
             self.global_search_loading = false;
-            self.clamp_list_selection();
+            let max = self.visible_story_count().saturating_sub(1);
+            self.selected = self.feed_selected.min(max);
             self.preview_scroll = 0;
             self.needs_redraw = true;
         }
@@ -792,24 +853,32 @@ impl App {
     }
 
     /// Enters/leaves the bookmarks view, remembering the feed selection.
+    /// Mutually exclusive with `global_search_view` so both cannot be active.
     pub fn toggle_bookmarks_view(&mut self) -> bool {
         self.bookmarks_view = !self.bookmarks_view;
         if self.bookmarks_view {
-            self.feed_selected = self.selected;
+            if self.global_search_view {
+                // Keep the original `feed_selected` saved before entering global search.
+                self.global_search_view = false;
+                self.global_search_loading = false;
+            } else {
+                self.feed_selected = self.selected;
+            }
             self.selected = 0;
         } else {
             let max = self.visible_story_count().saturating_sub(1);
             self.selected = self.feed_selected.min(max);
         }
+        self.preview_scroll = 0;
         self.needs_redraw = true;
         self.bookmarks_view
     }
 
     /// Selection to persist: the feed selection is what matters when the user
-    /// quits while browsing bookmarks.
+    /// quits while browsing bookmarks or global HN search results.
     #[must_use]
     pub fn feed_selection(&self) -> usize {
-        if self.bookmarks_view {
+        if self.bookmarks_view || self.global_search_view {
             self.feed_selected
         } else {
             self.selected
@@ -974,8 +1043,7 @@ impl App {
         self.clear_article_loading();
         let clean = sanitize_single_line_text(&message);
         self.article_error = Some(clean.clone());
-        self.status = clean;
-        self.needs_redraw = true;
+        self.set_status(StatusLevel::Error, clean);
     }
 
     pub fn set_image_picker(&mut self, picker: Picker) {
@@ -1090,12 +1158,10 @@ impl App {
     /// `max_cols` × `INLINE_IMAGE_MAX_ROWS` if needed.
     pub fn ensure_inline_image_encoded(&mut self, idx: usize, max_cols: u16) {
         let target_cols = max_cols.clamp(8, INLINE_IMAGE_MAX_COLS);
+        // Only re-encode when the target width changed (setting `inline_cols`
+        // even on Err prevents infinite per-frame encode retries).
         let needs_encode = match self.article_image_states.get(idx) {
-            Some(ArticleImageState::Loaded {
-                inline,
-                inline_cols,
-                ..
-            }) => inline.is_none() || *inline_cols != target_cols,
+            Some(ArticleImageState::Loaded { inline_cols, .. }) => *inline_cols != target_cols,
             _ => false,
         };
         if !needs_encode {
@@ -1182,26 +1248,30 @@ impl App {
                     .min(self.article_images.len().saturating_sub(1));
             }
         } else {
-            // Release full-screen lightbox protocol buffers when closed.
-            for slot in &mut self.article_image_states {
-                if let ArticleImageState::Loaded {
-                    lightbox,
-                    lightbox_size,
-                    ..
-                } = slot
-                {
-                    *lightbox = None;
-                    *lightbox_size = (0, 0);
-                }
-            }
+            self.clear_lightbox_protocols();
         }
         self.needs_redraw = true;
         self.image_lightbox_open
     }
 
+    pub fn clear_lightbox_protocols(&mut self) {
+        for slot in &mut self.article_image_states {
+            if let ArticleImageState::Loaded {
+                lightbox,
+                lightbox_size,
+                ..
+            } = slot
+            {
+                *lightbox = None;
+                *lightbox_size = (0, 0);
+            }
+        }
+    }
+
     pub fn close_image_lightbox(&mut self) {
         if self.image_lightbox_open {
             self.image_lightbox_open = false;
+            self.clear_lightbox_protocols();
             self.needs_redraw = true;
         }
     }
@@ -1221,6 +1291,7 @@ impl App {
         self.article_rows_key = None;
         if !self.images_enabled {
             self.image_lightbox_open = false;
+            self.clear_lightbox_protocols();
         }
         self.needs_redraw = true;
         self.images_enabled
@@ -1665,7 +1736,10 @@ impl App {
 
     pub fn jump_top(&mut self) {
         match self.current_view() {
-            View::List => self.selected = 0,
+            View::List => {
+                self.selected = 0;
+                self.preview_scroll = 0;
+            }
             View::Comments => {
                 if let Some(first) = self.filtered_comment_indices().first().copied() {
                     self.comment_selected = first;
@@ -1681,6 +1755,7 @@ impl App {
         match self.current_view() {
             View::List => {
                 self.selected = self.visible_story_count().saturating_sub(1);
+                self.preview_scroll = 0;
             }
             View::Comments => {
                 if let Some(last) = self.filtered_comment_indices().last().copied() {
@@ -1706,7 +1781,10 @@ impl App {
 
     pub fn begin_stories_loading(&mut self) -> u64 {
         self.stories_loading = true;
+        // Explicit user-driven load supersedes any in-flight background refresh.
+        self.background_refreshing = false;
         self.pending_stories_request_id = self.pending_stories_request_id.saturating_add(1);
+        self.status_level = StatusLevel::Loading;
         self.status = if self.nav_mode == NavMode::Infinite {
             if self.stories.is_empty() {
                 "Loading stories...".to_string()
@@ -1818,11 +1896,14 @@ impl App {
     }
 
     pub fn cache_stories(&mut self, feed: Feed, page: u32, stories: &[Story]) {
+        self.cache_stories_entry(feed, page, CachedStories::new(stories.to_vec()));
+    }
+
+    pub fn cache_stories_entry(&mut self, feed: Feed, page: u32, entry: CachedStories) {
         // Update insertion order (move to back if exists)
         self.stories_cache_order.retain(|k| k != &(feed, page));
         self.stories_cache_order.push_back((feed, page));
-        self.stories_cache
-            .insert((feed, page), CachedStories::new(stories.to_vec()));
+        self.stories_cache.insert((feed, page), entry);
         // Evict oldest entries when over capacity
         while self.stories_cache_order.len() > STORIES_CACHE_CAPACITY {
             if let Some(evicted) = self.stories_cache_order.pop_front() {
@@ -2341,6 +2422,7 @@ impl App {
     pub fn return_to_list(&mut self) {
         self.flow = AppFlowState::List;
         self.image_lightbox_open = false;
+        self.clear_lightbox_protocols();
         self.link_picker_open = false;
         // The read filter can shrink the visible list while a story is open,
         // so clamp the selection before rendering it again.
@@ -2349,6 +2431,8 @@ impl App {
         // dropped instead of yanking the user back into that view.
         self.clear_comments_loading();
         self.cancel_article_loading();
+        self.pending_comments_request_id = self.pending_comments_request_id.saturating_add(1);
+        self.pending_article_request_id = self.pending_article_request_id.saturating_add(1);
         self.needs_redraw = true;
     }
 
@@ -2448,10 +2532,15 @@ impl App {
         self.selected = 0;
         self.page = 1;
         self.feed_states.clear();
+        self.stories_loading = false;
+        self.background_refreshing = false;
+        self.pending_stories_request_id = self.pending_stories_request_id.saturating_add(1);
         self.needs_initial_load = true;
-        self.status = format!("Navigation mode: {}", self.nav_mode.as_str());
+        self.set_status(
+            StatusLevel::Info,
+            format!("Navigation mode: {}", self.nav_mode.as_str()),
+        );
         self.stories_version = self.stories_version.wrapping_add(1);
-        self.needs_redraw = true;
     }
 
     #[must_use]
@@ -3445,5 +3534,65 @@ mod tests {
         assert_eq!(app.toggle_selected_bookmark(), None);
         assert_eq!(app.bookmarks.len(), super::MAX_BOOKMARKS);
         assert!(app.status.contains("Bookmark limit"));
+    }
+
+    #[test]
+    fn begin_stories_loading_and_nav_mode_clear_background_refreshing() {
+        let mut app = App::new();
+        app.background_refreshing = true;
+        let _ = app.begin_stories_loading();
+        assert!(app.stories_loading);
+        assert!(!app.background_refreshing);
+
+        app.background_refreshing = true;
+        app.toggle_nav_mode();
+        assert!(!app.stories_loading);
+        assert!(!app.background_refreshing);
+        assert!(app.needs_initial_load);
+    }
+
+    #[test]
+    fn bookmarks_and_global_search_are_mutually_exclusive_and_preserve_feed_selection() {
+        let mut app = App::new();
+        app.stories = vec![
+            story("s1", Feed::Hottest, "One"),
+            story("s2", Feed::Hottest, "Two"),
+            story("s3", Feed::Hottest, "Three"),
+        ];
+        app.selected = 2;
+
+        // Enter global search -> saves feed_selected = 2
+        app.begin_global_search_fetch("rust".to_string());
+        assert!(app.global_search_view);
+        assert!(!app.bookmarks_view);
+        assert_eq!(app.feed_selection(), 2);
+
+        // Toggle bookmarks while in global search -> exits global search and preserves feed_selected = 2
+        assert!(app.toggle_bookmarks_view());
+        assert!(app.bookmarks_view);
+        assert!(!app.global_search_view);
+        assert_eq!(app.feed_selection(), 2);
+
+        // Exit bookmarks -> restores selected = 2
+        assert!(!app.toggle_bookmarks_view());
+        assert_eq!(app.selected, 2);
+    }
+
+    #[test]
+    fn jump_top_and_jump_bottom_reset_preview_scroll() {
+        let mut app = App::new();
+        app.stories = vec![
+            story("s1", Feed::Hottest, "One"),
+            story("s2", Feed::Hottest, "Two"),
+        ];
+        app.preview_scroll = 15;
+        app.jump_bottom();
+        assert_eq!(app.selected, 1);
+        assert_eq!(app.preview_scroll, 0);
+
+        app.preview_scroll = 9;
+        app.jump_top();
+        assert_eq!(app.selected, 0);
+        assert_eq!(app.preview_scroll, 0);
     }
 }

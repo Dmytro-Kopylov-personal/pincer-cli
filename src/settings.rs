@@ -12,8 +12,10 @@ pub struct RuntimeSettings {
     pub high_contrast: bool,
     pub theme: config::Theme,
     pub density: config::ListDensity,
+    pub density_explicit: bool,
     pub images: bool,
     pub split_pane: bool,
+    pub split_pane_explicit: bool,
     pub prefetch_max_pages: u32,
     pub hn_progressive_initial_comments: usize,
     pub hn_progressive_step_comments: usize,
@@ -47,8 +49,10 @@ pub fn resolve(
     let mut high_contrast = app.high_contrast;
     let mut theme = app.theme;
     let mut density = app.list_density;
+    let mut density_explicit = false;
     let mut images = app.images_enabled;
     let mut split_pane = app.split_pane;
+    let mut split_pane_explicit = false;
     let mut prefetch_max_pages = DEFAULT_PREFETCH_MAX_PAGES;
     let mut hn_progressive_initial_comments = DEFAULT_HN_PROGRESSIVE_INITIAL_COMMENTS;
     let mut hn_progressive_step_comments = DEFAULT_HN_PROGRESSIVE_STEP_COMMENTS;
@@ -67,8 +71,10 @@ pub fn resolve(
                 match api::Feed::from_str(feed) {
                     Ok(parsed) => startup_feed = parsed,
                     Err(err) => {
-                        app.status =
-                            format!("Config warning: {}", api::sanitize_single_line_text(&err));
+                        app.push_startup_warning(format!(
+                            "Config warning: {}",
+                            api::sanitize_single_line_text(&err)
+                        ));
                     }
                 }
             }
@@ -79,9 +85,16 @@ pub fn resolve(
                 restore_feed_page = restore;
             }
             if let Some(ref mode_str) = startup.nav_mode {
-                match mode_str.to_ascii_lowercase().as_str() {
+                match mode_str.trim().to_ascii_lowercase().as_str() {
                     "infinite" => app.nav_mode = NavMode::Infinite,
-                    _ => app.nav_mode = NavMode::Paged,
+                    "paged" => app.nav_mode = NavMode::Paged,
+                    other => {
+                        app.nav_mode = NavMode::Paged;
+                        app.push_startup_warning(format!(
+                            "Config warning: unknown nav_mode '{}'",
+                            api::sanitize_single_line_text(other)
+                        ));
+                    }
                 }
             }
         }
@@ -94,12 +107,14 @@ pub fn resolve(
             }
             if let Some(cfg_density) = ui.density {
                 density = cfg_density;
+                density_explicit = true;
             }
             if let Some(cfg_images) = ui.images {
                 images = cfg_images;
             }
             if let Some(cfg_split) = ui.split_pane {
                 split_pane = cfg_split;
+                split_pane_explicit = true;
             }
         }
         if let Some(perf) = cfg.performance.as_ref() {
@@ -148,7 +163,10 @@ pub fn resolve(
         match value.parse::<KeymapPreset>() {
             Ok(parsed) => preset = parsed,
             Err(err) => {
-                app.status = format!("Config warning: {}", api::sanitize_single_line_text(&err));
+                app.push_startup_warning(format!(
+                    "Config warning: {}",
+                    api::sanitize_single_line_text(&err)
+                ));
             }
         }
     }
@@ -156,7 +174,10 @@ pub fn resolve(
         match api::Feed::from_str(&value) {
             Ok(feed) => startup_feed = feed,
             Err(err) => {
-                app.status = format!("Config warning: {}", api::sanitize_single_line_text(&err));
+                app.push_startup_warning(format!(
+                    "Config warning: {}",
+                    api::sanitize_single_line_text(&err)
+                ));
             }
         }
     }
@@ -164,10 +185,10 @@ pub fn resolve(
         match value.parse::<u32>() {
             Ok(page) => startup_page = page.clamp(1, 1_000),
             Err(err) => {
-                app.status = format!(
+                app.push_startup_warning(format!(
                     "Config warning: invalid startup page: {}",
                     api::sanitize_single_line_text(&err.to_string())
-                );
+                ));
             }
         }
     }
@@ -181,15 +202,24 @@ pub fn resolve(
         match value.parse::<config::Theme>() {
             Ok(parsed) => theme = parsed,
             Err(err) => {
-                app.status = format!("Config warning: {}", api::sanitize_single_line_text(&err));
+                app.push_startup_warning(format!(
+                    "Config warning: {}",
+                    api::sanitize_single_line_text(&err)
+                ));
             }
         }
     }
     if let Ok(value) = std::env::var("PINCER_DENSITY") {
         match value.parse::<config::ListDensity>() {
-            Ok(parsed) => density = parsed,
+            Ok(parsed) => {
+                density = parsed;
+                density_explicit = true;
+            }
             Err(err) => {
-                app.status = format!("Config warning: {}", api::sanitize_single_line_text(&err));
+                app.push_startup_warning(format!(
+                    "Config warning: {}",
+                    api::sanitize_single_line_text(&err)
+                ));
             }
         }
     }
@@ -198,6 +228,7 @@ pub fn resolve(
     }
     if let Some(value) = parse_env_bool("PINCER_SPLIT_PANE", app) {
         split_pane = value;
+        split_pane_explicit = true;
     }
     if let Some(value) = parse_env_u32("PINCER_PREFETCH_MAX_PAGES", app) {
         prefetch_max_pages = value.clamp(1, MAX_PREFETCH_PAGES);
@@ -217,6 +248,7 @@ pub fn resolve(
     if let Some(value) = parse_env_u64("PINCER_HTTP_REQUEST_TIMEOUT_MS", app) {
         request_timeout_ms = value.clamp(MIN_REQUEST_TIMEOUT_MS, MAX_REQUEST_TIMEOUT_MS);
     }
+    request_timeout_ms = request_timeout_ms.max(connect_timeout_ms);
     if let Some(value) = parse_env_usize("PINCER_HTTP_RETRY_ATTEMPTS", app) {
         retry_attempts = value.clamp(1, MAX_RETRY_ATTEMPTS);
     }
@@ -225,7 +257,7 @@ pub fn resolve(
     }
 
     let keymap = Keymap::new(preset);
-    if keymap.preset() != KeymapPreset::Vim && !app.status.starts_with("Config warning:") {
+    if keymap.preset() != KeymapPreset::Vim && app.startup_warnings.is_empty() {
         app.status = format!("Loaded {} keymap preset", keymap.preset().as_str());
     }
     (
@@ -237,8 +269,10 @@ pub fn resolve(
             high_contrast,
             theme,
             density,
+            density_explicit,
             images,
             split_pane,
+            split_pane_explicit,
             prefetch_max_pages,
             hn_progressive_initial_comments,
             hn_progressive_step_comments,
@@ -257,7 +291,7 @@ fn parse_env_bool(var_name: &str, app: &mut App) -> Option<bool> {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => {
-            app.status = format!("Config warning: invalid boolean for {}", var_name);
+            app.push_startup_warning(format!("Config warning: invalid boolean for {}", var_name));
             None
         }
     }
@@ -268,11 +302,11 @@ fn parse_env_u32(var_name: &str, app: &mut App) -> Option<u32> {
     match value.parse::<u32>() {
         Ok(parsed) => Some(parsed),
         Err(err) => {
-            app.status = format!(
+            app.push_startup_warning(format!(
                 "Config warning: invalid {}: {}",
                 var_name,
                 api::sanitize_single_line_text(&err.to_string())
-            );
+            ));
             None
         }
     }
@@ -283,11 +317,11 @@ fn parse_env_u64(var_name: &str, app: &mut App) -> Option<u64> {
     match value.parse::<u64>() {
         Ok(parsed) => Some(parsed),
         Err(err) => {
-            app.status = format!(
+            app.push_startup_warning(format!(
                 "Config warning: invalid {}: {}",
                 var_name,
                 api::sanitize_single_line_text(&err.to_string())
-            );
+            ));
             None
         }
     }
@@ -298,11 +332,11 @@ fn parse_env_usize(var_name: &str, app: &mut App) -> Option<usize> {
     match value.parse::<usize>() {
         Ok(parsed) => Some(parsed),
         Err(err) => {
-            app.status = format!(
+            app.push_startup_warning(format!(
                 "Config warning: invalid {}: {}",
                 var_name,
                 api::sanitize_single_line_text(&err.to_string())
-            );
+            ));
             None
         }
     }
