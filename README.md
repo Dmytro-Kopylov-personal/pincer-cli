@@ -1,8 +1,8 @@
 # pincer-cli
 
-Terminal client for Lobsters and Hacker News.
+Terminal client for Lobsters, Hacker News, and custom RSS/Atom feeds.
 
-Supports story listing, a unified mixed feed, threaded comments, an in-terminal article reader, search, read tracking, bookmarks, paging/infinite scroll, and browser-open actions.
+Supports story listing, a unified mixed feed, threaded comments, an in-terminal article & PDF reader with inline images, local & global search, read tracking, bookmarks, paging/infinite scroll, and browser-open actions.
 
 For internals — runtime loop, state machine, caching/prefetch, and concurrency — see [ARCHITECTURE.md](ARCHITECTURE.md).
 
@@ -59,11 +59,17 @@ For internals — runtime loop, state machine, caching/prefetch, and concurrency
 - **Accessibility**:
   - visible selected marker (`▶`) in comments
   - non-color read (`✓`) and bookmark (`★`) cues in the story list
-  - source indicators include text tokens (`[L]` / `[H]` / `[A]` and `SRC:L` / `SRC:H` / `SRC:A`) so source does not rely on color
-  - optional high-contrast mode
+  - source indicators include text tokens (`[L]` / `[H]` / `[R]` / `[A]` and `SRC:L` / `SRC:H` / `SRC:R` / `SRC:A`) so source does not rely on color
+  - typed status badges (`[ERROR]`, `[WARN]`, `[LOADING]`, `[INFO]`)
+  - optional high-contrast mode and adaptive single-column help layout on narrow terminals
+- **Security & safety**:
+  - public-IP & DNS-rebinding SSRF enforcement (`PublicOnlyResolver`, `ValidatedPublicUrl`, `no_proxy` on untrusted fetches, HTTPS-downgrade & cross-host API redirect blocks)
+  - full ANSI/CSI/OSC, C1 control, Bidi override, and combining-mark sanitization on all untrusted feed/article/comment text, plus bracketed paste handling
+  - strict decompression, DOM, PDF, and image dimension/allocation budgets
+  - atomic, symlink-safe `0600` state persistence and bounded on-disk cache pruning
 - **Startup defaults**: Lobsters Hottest, page 1, paged mode (configurable)
-- **State persistence** across restarts (selection, read history, bookmarks; optional feed/page restore)
-- **Explicit flow state machine** for list, comments, article, search, help, and quit
+- **State persistence** across restarts (selection, read history, bookmarks, density, split-pane; optional feed/page restore)
+- **Orthogonal state machine** for views, list sources, search prompts, overlays, and quitting
 
 ---
 
@@ -71,7 +77,7 @@ For internals — runtime loop, state machine, caching/prefetch, and concurrency
 
 ### Requirements
 
-- Rust stable toolchain 1.96+ (see `rust-toolchain.toml`)
+- Rust stable toolchain 1.96.1+ (see `rust-toolchain.toml`)
 - Cargo
 
 ### Run
@@ -98,7 +104,7 @@ cargo build --release
 - `Tab`: cycle feeds (All, Lobsters Hottest/Newest, HN Top/New/Ask/Show, RSS)
 - `1`-`8`: jump to feed tab (`1`=All, `2`=Lobsters Hot, `3`=Lobsters New, `4`=HN Top, `5`=HN New, `6`=Ask HN, `7`=Show HN, `8`=Custom RSS)
 - `m`: toggle paged / infinite-scroll navigation
-- `r`: refresh current feed/page
+- `r`: refresh current feed/page (or re-run active global HN search)
 - `[` / `]` or `PgUp` / `PgDn`: previous / next page (paged mode) or jump a screen (infinite mode)
 - `Enter`: open selected story comments
 - `a`: open the selected story's article as readable text
@@ -144,7 +150,7 @@ cargo build --release
 
 ### Global
 
-- `?` or `F1`: toggle 2-column help overlay
+- `?` or `F1`: toggle help overlay (2-column on wide terminals, 1-column on narrow terminals)
 - `T`: cycle color theme live
 - `m`: toggle navigation mode
 - `p`: toggle profiling info in status line
@@ -154,44 +160,40 @@ cargo build --release
 
 ## Flow model
 
-The app uses a small explicit state machine:
+The app separates navigation into orthogonal, type-safe state axes:
 
-| State | Meaning |
-|---|---|
-| `List` | story feed browsing |
-| `Comments` | story comments browsing |
-| `SearchingComments` | in-comment search input |
-| `Article` | article reader |
-| `SearchingArticle` | in-article search input |
-| `Help*` | help overlay on top of the current base state |
-| `Quitting` | terminal exit |
+| Axis | Variants | Meaning |
+|---|---|---|
+| `View` | `List`, `Comments`, `Article` | Active primary screen |
+| `ListSource` | `Feed`, `Bookmarks`, `GlobalSearch` | Story collection backing `View::List` (mutually exclusive) |
+| `SearchMode` | `List`, `Global`, `Comments`, `Article` | Optional active search/filter input prompt |
+| `Overlay` | `Help`, `LinkPicker`, `ImageLightbox`, `None` | Top-most modal overlay with strict precedence (`Help > LinkPicker > ImageLightbox > None`) |
 
 Transitions are intentionally simple:
 
-- `List -> Comments` on `Enter`
+- `List -> Comments` on `Enter` (RSS stories open `Article` directly)
 - `List -> Article` on `a`
-- `Comments -> SearchingComments` on `/`
-- `Article -> SearchingArticle` on `/`
-- `Searching* -> *` on `Enter` or `Esc`
-- `Any -> Help(base)` on `?`
-- `Help(base) -> base` on `?` or `Esc`
-- `Help(base) -> Quitting` on `q`
-- `Comments|Article -> List` on `Esc` or `Backspace`
-- `List -> Quitting` on `q`
+- `List -> SearchMode::List` on `/`, `List -> SearchMode::Global` on `S`
+- `Comments -> SearchMode::Comments` on `/`, `Article -> SearchMode::Article` on `/`
+- Active `SearchMode` closes on `Enter` or `Esc`
+- `?` / `F1` toggles `Overlay::Help` without losing the underlying view or search prompt
+- `Comments | Article -> List` on `Esc` or `Backspace` (cancelling in-flight fetches)
+- `q` (or `Esc` from a clean feed list) sets `quitting` for clean terminal teardown
 
-Loading, refreshes, browser opens, and comment/article fetches are modeled as effects rather than state.
-
-The bookmarks view reuses the `List` state and swaps the story source; it is not a separate flow state.
+Loading, refreshes, browser opens, and comment/article/image fetches are modeled as background effects correlated by monotonic request IDs rather than UI flow states.
 
 ---
 
 ## Architecture
 
-At a high level: `main.rs` owns the terminal loop and spawns background loaders;
-`app.rs` owns all mutable state and the flow machine; `api.rs` adapts Lobsters/HN
-and performs article extraction; `ui.rs` renders. Network results arrive over
-channels and are applied only if still current. Caches are bounded in memory and
-backed by an on-disk cache with TTL-based revalidation.
+At a high level: `main.rs` owns the terminal loop and dispatches background work
+onto bounded `WorkerPool` lanes (`worker.rs`); `app.rs` owns mutable state and
+orthogonal view/source/overlay transitions; `api/` (`net`, `sanitize`, `article`,
+`pdf`, `providers`) adapts Lobsters/HN/RSS and performs article/PDF extraction;
+`ui/` (`theme`, `list`, `article`, `comments`, `overlays`) renders. Network
+results arrive over channels and are applied only if their monotonic request ID
+is still current. Memory caches use a shared `BoundedCache<K, V>`, backed by an
+age-preserving, pruned on-disk cache.
 
 See [ARCHITECTURE.md](ARCHITECTURE.md) for the detailed design with Mermaid
 diagrams: system context and module graph, runtime loop and concurrency model,
@@ -319,8 +321,8 @@ Cycle themes live at any time with `T`, or override at startup with `PINCER_THEM
 - **No stories shown**  
   Check network access to Lobsters/Hacker News endpoints, then press `r`.
 
-- **Article shows "Could not load the article"**  
-  The site may be paywalled or JavaScript-only. Press `o` to open it in a browser, or `r` to retry extraction.
+- **Article shows an error or "no readable article content found"**  
+  The site may require JavaScript, a login, or a bot-verification check (e.g., Cloudflare/WAF or HTTP `401`/`403`/`429`). Press `o` to open it in your browser, or `r` to retry extraction.
 
 - **A browser action failed**  
   Confirm your OS has a default browser configured.

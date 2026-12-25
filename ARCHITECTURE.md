@@ -45,9 +45,9 @@ Diagrams use [Mermaid](https://mermaid.js.org/) and render on GitHub.
    as a small state machine rather than ad-hoc booleans.
 4. **Bounded work.** Every cache is capacity-bounded, network retries are
    capped, and background prefetch has a configurable page budget.
-5. **Provider-agnostic UI.** Lobsters and Hacker News are adapted behind
-   [`src/api.rs`](src/api.rs); the UI only sees `Story`, `Comment`, and
-   `ArticleText`.
+5. **Provider-agnostic UI.** Lobsters, Hacker News, and custom RSS/Atom feeds
+   are adapted behind [`src/api/`](src/api/mod.rs); the UI only sees `Story`,
+   `Comment`, and `ArticleText`.
 6. **Accessibility is not color-only.** Read/bookmark/source/selection state all
    have textual or shape cues in addition to styling.
 7. **Fail soft.** A failed provider, stale cache, canceled load, or unreadable
@@ -59,11 +59,11 @@ Diagrams use [Mermaid](https://mermaid.js.org/) and render on GitHub.
 flowchart LR
   User["User (keyboard)"] --> Loop["main.rs event loop"]
   Loop --> App["App state<br/>app.rs"]
-  Loop --> Workers["Background loaders"]
-  Workers --> Api["api.rs adapters"]
-  Api --> Net["Lobsters / HN / article sites"]
-  Workers --> Caches["Memory caches<br/>disk cache"]
-  App --> Ui["ui.rs renderer"]
+  Loop --> Workers["Bounded WorkerPools<br/>worker.rs"]
+  Workers --> Api["api/ adapters"]
+  Api --> Net["Lobsters / HN / RSS / articles"]
+  Workers --> Caches["BoundedCache +<br/>pruned disk cache"]
+  App --> Ui["ui/ renderer"]
   Ui --> Term["Terminal"]
   Loop <--> StateFile["state.json"]
   Cfg["config.json + env"] --> Loop
@@ -71,21 +71,24 @@ flowchart LR
 ```
 
 The process is single-threaded from the UI's point of view. Everything that
-touches the network is spawned as a short-lived worker; the terminal loop keeps
-polling input and redrawing from in-memory state.
+touches the network runs on bounded worker pools (`pincer-io` for interactive
+requests and `pincer-bg` for speculative prefetch, hover previews, and inline
+images); the terminal loop keeps polling input and redrawing from in-memory
+state.
 
 ## 3. Module map
 
 ```mermaid
 flowchart TD
   Main["main.rs<br/>loop + loaders"] --> AppM["app.rs<br/>state machine"]
-  Main --> ApiM["api.rs<br/>providers"]
-  Main --> CacheM["cache.rs<br/>TTL + disk"]
+  Main --> ApiM["api/<br/>providers, net, article, pdf, sanitize"]
+  Main --> WorkerM["worker.rs<br/>bounded pools"]
+  Main --> CacheM["cache.rs<br/>BoundedCache + disk"]
   Main --> ConfigM["config.rs<br/>schema"]
   Main --> KeymapM["keymap.rs<br/>actions"]
   Main --> SettingsM["settings.rs<br/>resolution"]
   Main --> StateM["state.rs<br/>session state"]
-  Main --> UiM["ui.rs<br/>rendering"]
+  Main --> UiM["ui/<br/>theme, list, article, comments, overlays"]
 
   AppM --> ApiM
   AppM --> CacheM
@@ -107,15 +110,16 @@ flowchart TD
 
 | Module | Responsibility |
 |---|---|
-| [`src/main.rs`](src/main.rs) | Terminal setup, event loop, key handling, background loaders, channel plumbing, state load/save. |
-| [`src/app.rs`](src/app.rs) | `App` state, flow machine, per-feed state, selection/navigation, caches, read tracking, bookmarks, article view state, search/collapse state. |
-| [`src/api.rs`](src/api.rs) | Provider adapters (Lobsters, HN), mixed `All` feed, HTTP retries/timeouts, article readability extraction, permalinks. |
-| [`src/ui.rs`](src/ui.rs) | Rendering for banner/list/comments/article/status/help; theme palettes. |
-| [`src/cache.rs`](src/cache.rs) | TTL story cache value plus on-disk story/comment cache. |
-| [`src/settings.rs`](src/settings.rs) | Resolves defaults → config file → environment into `RuntimeSettings`. |
-| [`src/state.rs`](src/state.rs) | `state.json` schema and load/save. |
-| [`src/config.rs`](src/config.rs) | Config file schema and `Theme`. |
-| [`src/keymap.rs`](src/keymap.rs) | `KeyAction` enum and per-context vim/plain bindings. |
+| [`src/main.rs`](src/main.rs) | Terminal setup, event loop, key/mouse/paste handling, worker-pool dispatch, channel plumbing, state load/save. |
+| [`src/worker.rs`](src/worker.rs) | Fixed-size, bounded-queue `WorkerPool` used for interactive (`pincer-io`) and background (`pincer-bg`) tasks. |
+| [`src/app.rs`](src/app.rs) | `App` state, orthogonal view/search/overlay/list-source state, per-feed state, selection/navigation, `BoundedCache` instances, read tracking, bookmarks, article/image view state. |
+| [`src/api/`](src/api/mod.rs) | Split into `mod.rs` (models, `ApiError`, `Feed`/`ConcreteFeed`), `net.rs` (`ValidatedPublicUrl`, `PublicOnlyResolver`, bounded DNS pool, HTTP clients, `send_with_retry`, decompression), `sanitize.rs` (ANSI/Bidi/HTML sanitization, URL extraction), `article.rs` (readability/fallback extraction & bounded image decode), `pdf.rs` (`pdftotext` + pure-Rust fallback), and `providers.rs` (Lobsters, HN, Algolia search, RSS/Atom). |
+| [`src/ui/`](src/ui/mod.rs) | Split into `mod.rs` (frame layout, header/tabs/ribbon, status bar), `theme.rs` (7 palettes + rich text & Unicode search highlighting), `list.rs` (compact/cozy lists + split-pane preview), `article.rs` (reader + inline images + lightbox), `comments.rs` (threaded rails + rich comments), and `overlays.rs` (link picker + adaptive help modal). |
+| [`src/cache.rs`](src/cache.rs) | Generic `BoundedCache<K, V>`, age-preserving `CachedStories` TTL wrapper, and background-pruned on-disk story/comment cache. |
+| [`src/settings.rs`](src/settings.rs) | Resolves defaults → config file → environment into `RuntimeSettings` (with startup warning preservation). |
+| [`src/state.rs`](src/state.rs) | Atomic, symlink-safe `0600` `state.json` schema and load/save. |
+| [`src/config.rs`](src/config.rs) | Config file schema, `ListDensity`, and `Theme`. |
+| [`src/keymap.rs`](src/keymap.rs) | `KeyAction` enum and deduplicated common + Vim-extra bindings. |
 
 ## 4. Runtime loop
 
@@ -245,35 +249,42 @@ flowchart LR
 
 | Channel | Payload | Producer | Consumer | Matching rule |
 |---|---|---|---|---|
-| `stories` | `StoriesLoadResult` | page/batch fetchers | main loop | `request_id` must be current |
-| `prefetch` | `StoriesPrefetchResult` | prefetch workers | main loop | cache-only; no request ID |
-| `comments` | `CommentsLoadResult` | comment worker | main loop | `pending_comment_story_id` |
-| `article` | `ArticleLoadResult` | article worker | main loop | `article_story_short_id` |
+| `stories` | `StoriesLoadResult` | `pincer-io` / `pincer-bg` | main loop | `request_id` must be current |
+| `prefetch` | `StoriesPrefetchResult` | `pincer-bg` | main loop | cache-only; no request ID |
+| `comments` | `CommentsLoadResult` | `pincer-io` | main loop | `pending_comments_request_id` + `pending_comment_feed` + `pending_comment_story_id` |
+| `article` | `ArticleLoadResult` | `pincer-io` | main loop | `pending_article_request_id` + `article_story_feed` + `article_story_short_id` |
+| `image` | `ArticleImageLoadResult` | `pincer-bg` | main loop | `pending_article_request_id` + open article story |
+| `search` | `GlobalSearchResult` | `pincer-io` | main loop | `pending_search_request_id` + `global_search_query` |
+| `preview` | `PreviewCommentsResult` | `pincer-bg` | main loop | cache-only (bounded `preview_in_flight`) |
 
 ### Threading by workload
 
 | Workload | Threading model | Concurrency |
 |---|---|---|
-| Single story page | One worker; Lobsters is one request, HN fans out item requests. | 1 worker, up to 8 HN items |
-| Story batch (infinite scroll) | One worker; scoped threads per page. | Up to `count` pages |
-| HN page items | Scoped threads inside the page fetch. | 8 items at a time |
-| Comment tree | One worker; scoped threads per chunk, recursive. | `hn_comments_fetch_concurrency` (default 12) |
-| Article fetch/extraction | One worker per open/reload. | 1 request |
-| Disk cache writes | Detached short-lived threads. | fire-and-forget |
+| Interactive loads (stories, comments, articles, HN search) | `pincer-io` `WorkerPool` | 6 workers, 32-job bounded queue |
+| Speculative work (prefetch, tab keepalive, hover preview, inline images) | `pincer-bg` `WorkerPool` | 4 workers, 48-job bounded queue |
+| HN page items | Scoped threads inside the page fetch | 8 items at a time |
+| Comment tree | Scoped threads per chunk, recursive | `hn_comments_fetch_concurrency` (default 12) |
+| DNS resolution (`PublicOnlyResolver`) | Dedicated bounded DNS pool | 8 workers, 64-job bounded queue |
+| Disk cache writes & pruning | Dedicated `pincer-disk-cache` worker | 1 writer thread, 64-job bounded queue |
 
-The only shared synchronization is the HTTP client (`Mutex<Option<Client>>`), the
-API runtime config (`Mutex<ApiRuntimeConfig>`), and the scoped-thread joins.
-There is no shared mutable `App` state across threads.
+Shared synchronization is limited to the generation-versioned HTTP clients,
+`API_RUNTIME_CONFIG`, `CUSTOM_RSS_FEEDS`, bounded pool queues, and scoped-thread
+joins. There is no shared mutable `App` state across threads.
 
 ### Staleness and cancellation
 
-- **Stories**: every load carries a request ID. `switch_feed`, refresh, and mode
-  changes bump it; results for an older ID are dropped.
-- **Comments**: results are applied only while `pending_comment_story_id`
-  matches. Results for a canceled load are still written to the cache, but do
-  not touch the UI.
-- **Article**: results are applied only while `article_story_short_id` matches.
-- **Prefetch**: no request ID; prefetch results only update the cache.
+- **Stories**: every load carries a monotonic `request_id`. `switch_feed`,
+  refresh, and mode changes bump it; stale results are dropped.
+- **Comments**: results must match `pending_comments_request_id`,
+  `pending_comment_feed`, and `pending_comment_story_id`. Final results for a
+  canceled load are still cached without touching the UI.
+- **Article & images**: results must match `pending_article_request_id` and the
+  open `(feed, short_id)`. Returning to the list bumps both comment and article
+  request IDs.
+- **Global search**: results must match `pending_search_request_id` and
+  `global_search_query`.
+- **Prefetch & preview**: cache-only; never replace visible state.
 - **Background refresh**: flagged separately; its results update the cache but
   never replace the visible list.
 
@@ -312,36 +323,32 @@ stateDiagram-v2
   note right of List : ? opens Help over the current state. Esc leaves bookmarks instead of quitting.
 ```
 
-| State | Meaning |
-|---|---|
-| `List` | Story feed (or bookmarks view) browsing. |
-| `Comments` | Threaded comments pane. |
-| `SearchingComments` | Comment-search input. |
-| `Article` | Article reader. |
-| `SearchingArticle` | Article-search input. |
-| `Help*` | Help overlay on top of the base state (`HelpList`, `HelpComments`, `HelpSearchingComments`, `HelpArticle`, `HelpSearchingArticle`). |
-| `Quitting` | Terminal teardown. |
-
-`View` (`List`, `Comments`, `Article`) is derived from the flow state and drives
-rendering and key context:
-
-| Flow states | View | Key context |
+| Axis | Type | Variants / Values |
 |---|---|---|
-| `List`, `HelpList` | `List` | `List` |
-| `Comments`, `SearchingComments`, `HelpComments`, `HelpSearchingComments` | `Comments` | `Comments` / `Search` |
-| `Article`, `SearchingArticle`, `HelpArticle`, `HelpSearchingArticle` | `Article` | `Article` / `Search` |
+| Screen | `View` | `List`, `Comments`, `Article` |
+| List backing store | `ListSource` | `Feed`, `Bookmarks`, `GlobalSearch` (mutually exclusive) |
+| Active search prompt | `Option<SearchMode>` | `List`, `Global`, `Comments`, `Article` |
+| Top-most modal | `Overlay` | `Help > LinkPicker > ImageLightbox > None` |
+| Shutdown | `bool` (`quitting`) | Signals terminal teardown |
 
-### Help overlay
+`App::current_view()`, `App::is_search_mode()`, and `App::active_overlay()` are
+the single source of truth shared by rendering ([`src/ui/`](src/ui/mod.rs)) and
+keyboard/mouse/paste dispatch ([`src/main.rs`](src/main.rs)).
 
-Help is not a separate mode that loses the base view: each base state has a
-matching `Help*` variant, and toggling help twice (or pressing `Esc`) returns to
-the base state. `q` quits even while help is open.
+### Help and modal overlays
 
-### Bookmarks view is an overlay
+Help (`help_visible: bool`) is orthogonal to both `view` and `search_mode`, so
+toggling `?` twice (or pressing `Esc`) restores the exact underlying screen and
+search prompt. `App::active_overlay()` enforces strict modal precedence
+(`Help > LinkPicker > ImageLightbox > None`) consistently across rendering and
+input handlers.
 
-The bookmarks view is **not** a flow state. It is a boolean on `List` that swaps
-the story source from the active feed to saved stories. `Esc` leaves it instead
-of quitting; feed switching and paging leave it as needed.
+### List sources (`ListSource`)
+
+Bookmarks and global HN Algolia search are modeled as variants of `ListSource`
+(`Feed | Bookmarks | GlobalSearch`) rather than independent booleans, making
+conflicting states unrepresentable at compile time while preserving
+`feed_selected` for restoration on exit.
 
 ### Pinned open story
 
@@ -993,25 +1000,26 @@ Actions are pinned to immutable SHAs in both workflows.
 
 ### Add a provider/feed
 
-1. Add a `Feed` variant, `Source` mapping, label, endpoint, `as_str`, and tab
-   index in [`src/api.rs`](src/api.rs).
-2. Implement single-page fetch (and a batch path if the provider supports it),
-   including setting `Story.feed`.
+1. Add `Feed` and `ConcreteFeed` variants, `Source` mapping, label, endpoint,
+   `as_str`, and tab index in [`src/api/mod.rs`](src/api/mod.rs).
+2. Implement single-page fetch (and a batch path if the provider supports it)
+   in [`src/api/providers.rs`](src/api/providers.rs), including setting
+   `Story.feed`.
 3. Handle the variant in `fetch_stories`, `fetch_stories_batch`, and
    `fetch_story_detail[_progressive]`.
 4. Add it to the concrete feed list in [`src/main.rs`](src/main.rs) if it should
-   be prefetched, and to the banner/status chips in [`src/ui.rs`](src/ui.rs).
+   be prefetched, and to the banner/status chips in [`src/ui/mod.rs`](src/ui/mod.rs).
 5. Update config parsing, README, and tests.
 
-### Add a view or flow state
+### Add a view or overlay
 
-1. Add `AppFlowState` and `View` variants in [`src/app.rs`](src/app.rs) and map
-   them in `current_view`, `is_help_visible`, `is_search_mode`, `toggle_help`,
-   `mode`, and `mode_label`.
+1. Add a `View`, `SearchMode`, `ListSource`, or `Overlay` variant in
+   [`src/app.rs`](src/app.rs) and update `mode`, `mode_label`, and
+   `active_overlay`.
 2. Add a `KeyContext` and bindings in [`src/keymap.rs`](src/keymap.rs).
 3. Add handling in [`src/main.rs`](src/main.rs) and rendering in
-   [`src/ui.rs`](src/ui.rs).
-4. Update the help overlay, README, and flow tests.
+   [`src/ui/`](src/ui/mod.rs).
+4. Update the help overlay (`src/ui/overlays.rs`), README, and flow tests.
 
 ### Add a keybinding
 
@@ -1055,8 +1063,10 @@ Actions are pinned to immutable SHAs in both workflows.
 
 ## 23. Known limitations and future work
 
-- **The disk cache is startup-oriented and unbounded.** Only page 1 of concrete
-  feeds and recent comments are read back; files accumulate until cleared.
+- **The disk cache is startup-oriented.** Only page 1 of concrete feeds and
+  recent comments are hydrated on startup; disk cache growth is bounded by the
+  background writer's file-count (200), total-byte (128 MiB), and stale-temp
+  pruner.
 - **`All` mixes only Hottest + HN Top.** It is a rank interleave, not a unified
   hotness score, and does not deduplicate the same URL submitted to both sites.
 - **No authentication.** Voting, submitting, and posting are out of scope.

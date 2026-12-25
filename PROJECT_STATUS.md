@@ -31,8 +31,8 @@ bookmarks; persistence; and CI/release workflows.
   - status/help line adapts for search mode input,
   - source visibility chips in the top banner (Lobsters, HN, All, or Saved view), with text tokens so source never relies on color.
 - **Flow model**:
-  - explicit app flow state machine separates list browsing, comments browsing, article reading, in-view search, help overlay, and quitting,
-  - loading/error/browser actions remain effects/status updates instead of separate long-lived modes.
+  - orthogonal state axes (`View`, `ListSource`, `SearchMode`, `Overlay`, `quitting`) eliminate conflicting boolean states and enforce unified modal precedence (`Help > LinkPicker > ImageLightbox > None`),
+  - loading/error/browser actions remain request-ID-correlated background effects on bounded `WorkerPool` lanes (`pincer-io` and `pincer-bg`).
 - **Accessibility**:
   - explicit mode visibility in the status area (`SEARCH: ...` prompt while entering comment/article search),
   - help visibility indicator via dedicated keybindings overlay (`?`) with in-context controls,
@@ -56,9 +56,9 @@ bookmarks; persistence; and CI/release workflows.
 
 ## Controls
 
-- **Global/list**: `j/k`, arrows, mouse wheel/click, `g/G`, `tab` / `1`-`5` (feeds), `/` (live filter), `w` (split-pane preview), `y` (OSC 52 copy URL), `v` (compact/cozy), `T` (cycle theme), `m` (nav mode), `r`, `enter`, `a` (article reader), `s` (bookmark), `B` (bookmarks view), `u` (unread filter), `o`, `b`, `[`/`]`, `PageUp`/`PageDown`, `?`, `p`, `q`
-- **Article**: `j/k`, arrows, mouse wheel, `g/G`, `Space`/`PageUp`/`PageDown`, `/`, `n`, `i` (image lightbox), `I` (toggle images), `y` (copy URL), `o`, `r`, `T`, `Esc`, `?`, `p`, `q`
-- **Comments**: `j/k`, arrows, mouse wheel, `g/G`, `/`, `n`, `J`/`K` (next/prev root), `P` (parent), `H`, `z` (fold subtree), `y` (copy permalink), `o`, `b`, `c`, `T`, `Esc`, `?`, `p`, `q`
+- **Global/list**: `j/k`, arrows, mouse wheel/click, `g/G`, `tab` / `1`-`8` (feeds), `/` (live filter), `S` (global HN search), `w` (split-pane preview, `{`/`}` scroll), `y` (OSC 52 copy URL), `v` (compact/cozy), `T` (cycle theme), `m` (nav mode), `r`, `enter`, `a` (article reader), `s` (bookmark), `B` (bookmarks view), `u` (unread filter), `o`, `b`, `[`/`]`, `PageUp`/`PageDown`, `?`, `p`, `q`
+- **Article**: `j/k`, arrows, mouse wheel, `g/G`, `Space`/`PageUp`/`PageDown`, `/`, `n`, `i` (image lightbox), `I` (toggle images), `L` (link picker), `y` (copy URL), `o`, `r`, `T`, `Esc`, `?`, `p`, `q`
+- **Comments**: `j/k`, arrows, mouse wheel, `g/G`, `/`, `n`, `J`/`K` (next/prev root), `P` (parent), `H`, `z` (fold subtree), `L` (link picker), `y` (copy permalink), `o`, `b`, `c`, `T`, `Esc`, `?`, `p`, `q`
 
 ### Accessibility usage notes
 
@@ -70,27 +70,30 @@ bookmarks; persistence; and CI/release workflows.
 
 ## Architecture
 
-`main.rs` owns the terminal loop and background loaders; `app.rs` owns all
-mutable state and the flow machine; `api.rs` adapts Lobsters/HN and extracts
-articles; `ui.rs` renders. Results arrive over channels and are applied only if
-still current; caches are bounded and revalidated with a TTL.
+`main.rs` owns the terminal loop and dispatches background work onto bounded
+`WorkerPool` lanes (`worker.rs`); `app.rs` owns all mutable state and orthogonal
+view/source/overlay transitions; `api/` adapts Lobsters/HN/RSS and performs
+hardened article/PDF extraction; `ui/` renders. Results arrive over channels and
+are applied only when their monotonic request ID is still current; memory caches
+share `BoundedCache<K, V>` and disk caches preserve age and prune automatically.
 
 Detailed design, invariants, and extension guidance:
 [ARCHITECTURE.md](ARCHITECTURE.md).
 
-- `src/main.rs`: terminal loop, input handling, flow transitions, background loaders (stories/comments/article), persistence load/save hooks.
-- `src/app.rs`: app flow state machine, comments/wrap caches, article state, search/collapse/profiling state, read tracking + unread filter, bookmarks view, selection/navigation helpers.
-- `src/api.rs`: provider adapters + HTTP fetch, mixed-feed interleaving, article readability extraction, shared client, timeout/retry logic, permalink builder, and HN comment-tree flattening.
-- `src/cache.rs`: TTL story caches plus on-disk story/comments cache.
-- `src/settings.rs`: config + environment resolution.
-- `src/state.rs`: persisted local state load/save (selection, recent stories, read history, bookmarks, list density).
-- `src/ui.rs`: ratatui rendering for tab bar/list/comments/article/status + 2-column help overlay, 7 theme palettes (`dark`/`pincer`/`catppuccin`/`tokyo-night`/`gruvbox`/`light`/`ansi`).
-- `tests/*.rs`: render-oriented regression tests via `ratatui::TestBackend`.
+- `src/main.rs`: terminal loop, input/mouse/paste handling, worker-pool dispatch, persistence load/save hooks.
+- `src/worker.rs`: fixed-size, bounded-queue `WorkerPool` separating interactive (`pincer-io`) and background (`pincer-bg`) workloads.
+- `src/app.rs`: orthogonal app state (`View`, `ListSource`, `SearchMode`, `Overlay`), `BoundedCache` instances, comments/wrap caches, article/image state, read tracking + unread filter, bookmarks, selection/navigation helpers.
+- `src/api/`: modularized into `mod.rs` (models, `ApiError`, `ConcreteFeed`), `net.rs` (`ValidatedPublicUrl`, `PublicOnlyResolver`, bounded DNS pool, retries, decompression), `sanitize.rs` (ANSI/Bidi/HTML sanitization), `article.rs` (readability/fallback + bounded image decode), `pdf.rs` (`pdftotext` + pure-Rust fallback), and `providers.rs` (Lobsters, HN, Algolia search, RSS/Atom).
+- `src/cache.rs`: generic `BoundedCache<K, V>`, age-preserving `CachedStories` TTL wrapper, and bounded pruned on-disk story/comments cache.
+- `src/settings.rs`: config + environment resolution with startup warning preservation.
+- `src/state.rs`: atomic, symlink-safe `0600` persisted local state load/save.
+- `src/ui/`: modularized into `mod.rs` (header/tabs/ribbon/status), `theme.rs` (7 palettes + rich text & Unicode search highlighting), `list.rs` (compact/cozy + split-pane preview), `article.rs` (reader + inline images + lightbox), `comments.rs` (threaded rails + rich comments), and `overlays.rs` (link picker + adaptive help modal).
+- `tests/*.rs`: render-oriented regression and proptest fuzz tests via `ratatui::TestBackend`.
 
 ## Test/quality status
 
-- Current suite passes (`cargo test --quiet`).
-- Clippy-clean with strict warnings enabled in the local review loop.
+- Current suite passes (`cargo test --quiet`: 97 unit + 73 integration = 170 tests).
+- Clippy-clean with strict `-D warnings` across `--all-targets --all-features`.
 - `cargo audit` is clean; the hosted CI `test` and `audit` jobs pass.
 
 ## Documentation
@@ -121,4 +124,4 @@ Detailed design, invariants, and extension guidance:
 
 ## Dependencies
 
-`ratatui 0.30`, `ratatui-image 12`, `image 0.25`, `crossterm 0.28`, `reqwest 0.12` (blocking, rustls-tls, json), `serde`/`serde_json`, `open 5`, `anyhow`, `textwrap 0.16`, `dom_smoothie 0.20` (article readability extraction), `unicode-width 0.2` (display-width layout), and `url 2` (browser URL validation). Dev: `proptest 1`.
+`ratatui 0.30`, `ratatui-image 12`, `image 0.25`, `crossterm 0.29`, `reqwest 0.12` (blocking, rustls-tls, json), `serde`/`serde_json 1.0.157`, `flate2 1`, `open 5`, `anyhow`, `textwrap 0.16`, `dom_smoothie 0.20` (article readability extraction), `unicode-width 0.2` (display-width layout), `url 2` (URL validation), and `libc 0.2` (unix). Dev: `proptest 1`.

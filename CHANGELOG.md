@@ -2,6 +2,29 @@
 
 All notable changes to this project are documented in this file.
 
+## [Unreleased]
+
+### Security
+
+- **SSRF & network hardening**: enforced public-IP validation on URLs, redirects, and resolved DNS addresses via `PublicOnlyResolver` backed by a bounded DNS worker pool (with dropped-future cancellation), bypassed proxy env vars (`no_proxy`) on untrusted article/image/RSS fetches, blocked HTTPS-to-HTTP downgrade redirects and cross-host API redirects, and rejected userinfo credentials and non-public IPv4/IPv6 ranges (including CGNAT, ULA, link-local, metadata, 6to4, Teredo, and NAT64).
+- **Terminal & input hardening**: stripped ANSI CSI/OSC/ESC sequences, C1 controls, Unicode Bidi/invisible format characters, and excessive combining marks across stories, comments, articles, errors, and status bars; enabled bracketed paste (guarded while help is open); lazily initialized `ratatui_image::Picker` only when images are active and restored tmux `allow-passthrough` on exit.
+- **Parser & resource budgets**: enforced strict decompressed byte limits on `gzip`/`deflate` HTTP responses, pre-decode image dimension/memory limits with 8-bit downscaling, DOM element/subtree caps for readability & HTML fallback, bounded `pdftotext` subprocess timeouts and pure-Rust PDF stream/inflation/wall-clock limits, RSS feed/description caps, and bookmark/infinite-list caps.
+- **Persistence & supply chain**: hardened state/config/cache I/O against symlinks, oversized files, and directory traversal with `0600` private permissions, bounded disk-cache pruning (file count, total bytes, and stale temp-file reaping), bumped Rust toolchain to `1.96.1` and `serde_json` to `1.0.157`, pinned `cargo-audit =0.23.0`, and pinned GitHub Actions workflow refs to full commit SHAs.
+
+### Changed
+
+- **Type-safe API & cache internals**: introduced typed `ApiError` (replacing error-string sniffing for retryability and HTTP `404`), `ValidatedPublicUrl` newtype, `ConcreteFeed`, and generic `BoundedCache<K, V>` (replacing 5 hand-rolled `HashMap` + `VecDeque` caches in `App`).
+- **Orthogonal App state & unified overlays**: replaced the 15-variant `AppFlowState` and parallel `bookmarks_view`/`global_search_view` booleans with orthogonal `View`, `ListSource`, `SearchMode`, and single-source-of-truth `Overlay` precedence (`Help > LinkPicker > ImageLightbox > None`).
+- **Code deduplication**: unified HTTP retry loops (`send_with_retry`), client caching, HN story/comment helpers, and `Keymap` Vim/Plain bindings.
+- **Modularization & bounded worker pools**: introduced a bounded `WorkerPool` (`src/worker.rs`) with separate interactive (`pincer-io`) and background (`pincer-bg`) lanes so speculative prefetch/previews/images never starve user fetches or spawn unbounded OS threads, and decomposed `src/api.rs` (`net`, `sanitize`, `article`, `pdf`, `providers`) and `src/ui.rs` (`theme`, `list`, `article`, `comments`, `overlays`) into focused submodules.
+
+### Fixed
+
+- **Article & feed preview reliability**: added `gzip`/`deflate` HTTP decompression (without double-inflating corrupt zlib), ISO-8859-1 / Windows-1252 fallback decoding, fast-fail bot-challenge and `4xx` handling, stripped-DOM HTML fallback extraction, and RSS/Atom `<![CDATA[...]]>` + `<link>` normalization.
+- **HTML & RSS correctness**: decoded HN URL entities (`&#x2F;`, `&nbsp;`, `&mdash;`, decimal/hex entities) while preserving bare `&` (e.g., `R&D`), handled HTML tags with attributes/self-closing syntax, stabilized RSS story IDs across new-item prepends, and fixed duplicate-title stripping around word boundaries and hero image markers.
+- **Async & state race fixes**: added monotonic `request_id` correlation for comments, articles, images, and global search; prevented `stories_loading` hangs on aborted multi-page batches; cleared `background_refreshing` on explicit loads and nav-mode toggles; preserved startup config warnings past initial fetch; fixed disk cache TTL age across restarts; fixed `r` in global HN search and `Event::Paste` while help is visible; reset `preview_scroll` on `g`/`G`; tracked `state_dirty` on mouse actions; and prevented per-frame inline image encode retry loops.
+- **UI & accessibility fixes**: fixed `high_contrast` chip contrast and `Theme::Ansi` muted/quote legibility, eliminated double-wrap/double-encode in `draw_article`, fixed Unicode multi-char lowercase search highlighting (e.g., `'İ'`), replaced substring `"error"` status sniffing with typed `StatusLevel`, fixed score spacer alignment and Help vs. LinkPicker status precedence, wrapped empty-state/lightbox messages, and added single-column help layout on narrow terminals.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added
