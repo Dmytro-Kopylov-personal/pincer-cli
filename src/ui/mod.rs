@@ -7,10 +7,10 @@ mod theme;
 use article::{draw_article, draw_image_lightbox};
 use comments::draw_comments;
 use list::draw_list;
-use overlays::{draw_help_overlay, draw_link_picker};
+use overlays::{draw_help_overlay, draw_link_picker, draw_theme_picker, draw_toast};
 #[cfg(test)]
 use theme::highlight_matches_spans;
-use theme::{build_keycap_spans, chip_style, Palette};
+use theme::{brand_badge_spans, build_keycap_spans, chip_style, Palette};
 
 use crate::api::{Feed, Source, TAB_FEEDS};
 use crate::app::{App, ListSource, NavMode, Overlay, StatusLevel, View};
@@ -65,8 +65,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match app.active_overlay() {
         Overlay::ImageLightbox => draw_image_lightbox(f, app, &palette),
         Overlay::LinkPicker => draw_link_picker(f, app, &palette),
+        Overlay::ThemePicker => draw_theme_picker(f, app, &palette),
         Overlay::Help => draw_help_overlay(f, app, &palette),
-        Overlay::None => {}
+        Overlay::None => draw_toast(f, app, &palette),
     }
 }
 
@@ -134,13 +135,7 @@ fn draw_tab_bar(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
 
     let brand = " >< pincer ";
     if total_width >= 60 {
-        left_spans.push(Span::styled(
-            brand,
-            Style::default()
-                .fg(palette.chip_fg)
-                .bg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
+        left_spans.extend(brand_badge_spans(app, palette));
         left_spans.push(Span::styled(" ", base_style));
         left_width += brand.width() + 1;
     }
@@ -315,13 +310,7 @@ fn draw_compact_banner(f: &mut Frame, app: &App, area: Rect, palette: &Palette) 
 
     if total_width >= 76 {
         let brand = " >< pincer ";
-        spans.push(Span::styled(
-            brand,
-            Style::default()
-                .fg(palette.chip_fg)
-                .bg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        ));
+        spans.extend(brand_badge_spans(app, palette));
         used += brand.width();
     }
 
@@ -519,6 +508,16 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect, palette: &Palette) {
     } else if app.active_overlay() == Overlay::Help {
         hint = "Recovery: Press ? or Esc to close help.".to_string();
         build_keycap_spans(&[("? / esc", "=close help"), ("q", "=quit")], palette)
+    } else if app.active_overlay() == Overlay::ThemePicker {
+        build_keycap_spans(
+            &[
+                ("j/k / T", " preview"),
+                ("enter", "=apply theme"),
+                ("esc", "=cancel"),
+                ("q", "=quit"),
+            ],
+            palette,
+        )
     } else if app.active_overlay() == Overlay::LinkPicker {
         build_keycap_spans(
             &[

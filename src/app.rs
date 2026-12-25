@@ -66,13 +66,23 @@ pub enum SearchMode {
 }
 
 /// Single-source-of-truth top-most modal overlay with strict precedence:
-/// `Help > LinkPicker > ImageLightbox > None`.
+/// `Help > ThemePicker > LinkPicker > ImageLightbox > None`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Overlay {
     None,
     Help,
+    ThemePicker,
     LinkPicker,
     ImageLightbox,
+}
+
+const TOAST_DURATION: Duration = Duration::from_millis(2200);
+
+#[derive(Debug, Clone)]
+struct Toast {
+    message: String,
+    level: StatusLevel,
+    expires_at: Instant,
 }
 
 /// Interactive hit-test regions recorded during rendering for mouse support.
@@ -267,6 +277,11 @@ pub struct App {
     pub link_picker_title: String,
     pub link_picker_links: Vec<ArticleLink>,
     pub link_picker_selected: usize,
+    /// Visual theme picker modal state (`T` anywhere).
+    pub theme_picker_open: bool,
+    theme_picker_original: Theme,
+    /// Transient bottom-right floating toast notification.
+    toast: Option<Toast>,
     /// Whether inline article images are enabled (`I` toggles live).
     pub images_enabled: bool,
     /// Terminal graphics protocol picker, lazily initialized only when pixel
@@ -383,6 +398,9 @@ impl App {
             link_picker_title: String::new(),
             link_picker_links: Vec::new(),
             link_picker_selected: 0,
+            theme_picker_open: false,
+            theme_picker_original: Theme::default(),
+            toast: None,
             images_enabled: true,
             picker: None,
             image_cache: BoundedCache::with_byte_budget(
@@ -456,6 +474,8 @@ impl App {
     pub fn active_overlay(&self) -> Overlay {
         if self.help_visible {
             Overlay::Help
+        } else if self.theme_picker_open {
+            Overlay::ThemePicker
         } else if self.link_picker_open {
             Overlay::LinkPicker
         } else if self.image_lightbox_open && self.view == View::Article {
@@ -463,6 +483,67 @@ impl App {
         } else {
             Overlay::None
         }
+    }
+
+    pub fn open_theme_picker(&mut self) {
+        self.theme_picker_original = self.theme;
+        self.theme_picker_open = true;
+        self.needs_redraw = true;
+    }
+
+    pub fn step_theme_picker(&mut self, delta: i32) -> Theme {
+        let len = Theme::ALL.len() as i32;
+        let current = Theme::ALL
+            .iter()
+            .position(|&t| t == self.theme)
+            .unwrap_or(0) as i32;
+        let next = (current + delta).rem_euclid(len) as usize;
+        self.theme = Theme::ALL[next];
+        self.needs_redraw = true;
+        self.theme
+    }
+
+    pub fn confirm_theme_picker(&mut self) -> Theme {
+        self.theme_picker_open = false;
+        self.needs_redraw = true;
+        self.theme
+    }
+
+    pub fn cancel_theme_picker(&mut self) -> Theme {
+        self.theme = self.theme_picker_original;
+        self.theme_picker_open = false;
+        self.needs_redraw = true;
+        self.theme
+    }
+
+    pub fn show_toast(&mut self, level: StatusLevel, message: impl Into<String>) {
+        let clean = sanitize_single_line_text(&message.into());
+        if clean.is_empty() {
+            return;
+        }
+        self.toast = Some(Toast {
+            message: clean,
+            level,
+            expires_at: Instant::now() + TOAST_DURATION,
+        });
+        self.needs_redraw = true;
+    }
+
+    #[must_use]
+    pub fn active_toast(&self) -> Option<(&str, StatusLevel)> {
+        let toast = self.toast.as_ref()?;
+        (Instant::now() < toast.expires_at).then_some((toast.message.as_str(), toast.level))
+    }
+
+    pub fn clear_expired_toast(&mut self) -> bool {
+        if let Some(ref toast) = self.toast {
+            if Instant::now() >= toast.expires_at {
+                self.toast = None;
+                self.needs_redraw = true;
+                return true;
+            }
+        }
+        false
     }
 
     /// The raw story collection backing the list view.
@@ -1435,15 +1516,20 @@ impl App {
         self.article_text.is_empty()
     }
 
-    /// Rough reading time in whole minutes (~220 wpm, minimum 1 min when non-empty).
+    /// Total word count of the currently loaded article body (excluding image markers).
     #[must_use]
-    pub fn article_estimated_read_minutes(&self) -> Option<usize> {
-        let words: usize = self
-            .article_text
+    pub fn article_word_count(&self) -> usize {
+        self.article_text
             .lines()
             .filter(|l| parse_article_image_marker(l).is_none())
             .map(|l| l.split_whitespace().count())
-            .sum();
+            .sum()
+    }
+
+    /// Rough reading time in whole minutes (~220 wpm, minimum 1 min when non-empty).
+    #[must_use]
+    pub fn article_estimated_read_minutes(&self) -> Option<usize> {
+        let words = self.article_word_count();
         if words == 0 {
             return None;
         }
@@ -2350,6 +2436,7 @@ impl App {
         self.image_lightbox_open = false;
         self.clear_lightbox_protocols();
         self.link_picker_open = false;
+        self.theme_picker_open = false;
         // The read filter can shrink the visible list while a story is open,
         // so clamp the selection before rendering it again.
         self.clamp_list_selection();

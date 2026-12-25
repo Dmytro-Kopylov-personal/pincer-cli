@@ -582,6 +582,7 @@ fn run(
             }
         }
 
+        app.clear_expired_toast();
         if app.is_quitting() {
             break;
         }
@@ -591,7 +592,8 @@ fn run(
             || app.background_refreshing
             || app.article_loading
             || app.article_images_loading()
-            || app.global_search_loading;
+            || app.global_search_loading
+            || app.active_toast().is_some();
         let poll_duration = if loading {
             Duration::from_millis(80)
         } else {
@@ -762,6 +764,31 @@ fn handle_key(
         Overlay::Help => {
             match code {
                 KeyCode::Esc | KeyCode::Char('?') => app.toggle_help(),
+                KeyCode::Char('q') => app.request_quit(),
+                _ => {}
+            }
+            return;
+        }
+        Overlay::ThemePicker => {
+            match code {
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('T') | KeyCode::Tab => {
+                    let next = app.step_theme_picker(1);
+                    app.status = format!("Preview theme: {}", next.as_str());
+                }
+                KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                    let prev = app.step_theme_picker(-1);
+                    app.status = format!("Preview theme: {}", prev.as_str());
+                }
+                KeyCode::Enter => {
+                    let chosen = app.confirm_theme_picker();
+                    let label = format!("Theme: {}", chosen.as_str());
+                    app.set_status(StatusLevel::Success, label.clone());
+                    app.show_toast(StatusLevel::Success, label);
+                }
+                KeyCode::Esc | KeyCode::Backspace => {
+                    let restored = app.cancel_theme_picker();
+                    app.set_status(StatusLevel::Info, format!("Theme: {}", restored.as_str()));
+                }
                 KeyCode::Char('q') => app.request_quit(),
                 _ => {}
             }
@@ -950,13 +977,14 @@ fn handle_key(
         }
         KeyAction::ToggleNavMode => app.toggle_nav_mode(),
         KeyAction::CycleTheme => {
-            let next = app.cycle_theme();
-            app.status = format!("Theme: {}", next.as_str());
+            app.open_theme_picker();
+            app.status = format!("Theme picker ({} active)", app.theme.as_str());
         }
         KeyAction::ToggleDensity => {
             if matches!(app.current_view(), View::List) {
                 let next = app.toggle_list_density();
                 app.status = format!("List density: {}", next.as_str());
+                app.show_toast(StatusLevel::Info, format!("Density: {}", next.as_str()));
             }
         }
         KeyAction::ToggleSplitPane => {
@@ -967,6 +995,14 @@ fn handle_key(
                 } else {
                     String::from("Split-pane preview disabled")
                 };
+                app.show_toast(
+                    StatusLevel::Info,
+                    if enabled {
+                        "Split preview: on"
+                    } else {
+                        "Split preview: off"
+                    },
+                );
             }
         }
         KeyAction::PreviewScrollDown => {
@@ -1147,6 +1183,14 @@ fn handle_key(
                 } else {
                     String::from("Showing read and unread stories")
                 };
+                app.show_toast(
+                    StatusLevel::Info,
+                    if hiding {
+                        "Unread filter: on"
+                    } else {
+                        "Unread filter: off"
+                    },
+                );
             }
         }
         KeyAction::ToggleBookmark => {
@@ -1154,10 +1198,12 @@ fn handle_key(
                 match app.toggle_selected_bookmark() {
                     Some(true) => {
                         app.status = format!("Saved story ({} bookmarked)", app.bookmarks.len());
+                        app.show_toast(StatusLevel::Success, "★ Saved story");
                     }
                     Some(false) => {
                         app.status =
                             format!("Removed bookmark ({} bookmarked)", app.bookmarks.len());
+                        app.show_toast(StatusLevel::Info, "Removed bookmark");
                     }
                     None => app.status = String::from("No story selected"),
                 }
@@ -1204,8 +1250,13 @@ fn handle_key(
                 if enabled {
                     start_article_image_fetches(app, image_tx);
                     app.status = format!("Article images enabled ({})", app.image_protocol_label());
+                    app.show_toast(
+                        StatusLevel::Info,
+                        format!("Images: on ({})", app.image_protocol_label()),
+                    );
                 } else {
                     app.status = String::from("Article images disabled");
+                    app.show_toast(StatusLevel::Info, "Images: off");
                 }
             }
         }
@@ -2284,7 +2335,8 @@ fn copy_url_to_clipboard(app: &mut App, url: &str, label: &str) {
         .and_then(|_| stdout.flush())
     {
         Ok(()) => {
-            app.status = format!("Copied {label}: {canonical}");
+            app.set_status(StatusLevel::Success, format!("Copied {label}: {canonical}"));
+            app.show_toast(StatusLevel::Success, format!("Copied {label}"));
         }
         Err(err) => {
             app.status = format!(
@@ -2318,6 +2370,10 @@ fn handle_mouse(
     match mouse.kind {
         MouseEventKind::ScrollDown => match app.active_overlay() {
             Overlay::Help => {}
+            Overlay::ThemePicker => {
+                let next = app.step_theme_picker(1);
+                app.status = format!("Preview theme: {}", next.as_str());
+            }
             Overlay::LinkPicker => app.move_link_picker(1),
             Overlay::ImageLightbox => app.step_image_lightbox(1),
             Overlay::None => {
@@ -2332,6 +2388,10 @@ fn handle_mouse(
         },
         MouseEventKind::ScrollUp => match app.active_overlay() {
             Overlay::Help => {}
+            Overlay::ThemePicker => {
+                let prev = app.step_theme_picker(-1);
+                app.status = format!("Preview theme: {}", prev.as_str());
+            }
             Overlay::LinkPicker => app.move_link_picker(-1),
             Overlay::ImageLightbox => app.step_image_lightbox(-1),
             Overlay::None => {
@@ -2348,6 +2408,11 @@ fn handle_mouse(
             match app.active_overlay() {
                 Overlay::Help => {
                     app.toggle_help();
+                    return;
+                }
+                Overlay::ThemePicker => {
+                    let chosen = app.confirm_theme_picker();
+                    app.show_toast(StatusLevel::Success, format!("Theme: {}", chosen.as_str()));
                     return;
                 }
                 Overlay::LinkPicker => {

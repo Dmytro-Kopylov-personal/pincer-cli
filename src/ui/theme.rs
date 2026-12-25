@@ -39,7 +39,11 @@ pub(super) struct Palette {
 
 impl Palette {
     pub(super) fn from_app(app: &App) -> Self {
-        if app.high_contrast {
+        Self::for_theme(app.theme, app.high_contrast)
+    }
+
+    pub(super) fn for_theme(theme: Theme, high_contrast: bool) -> Self {
+        if high_contrast {
             return Self {
                 text: Color::White,
                 muted: Color::Gray,
@@ -82,7 +86,7 @@ impl Palette {
                 ],
             };
         }
-        match app.theme {
+        match theme {
             Theme::Dark => Self {
                 text: Color::Rgb(236, 240, 248),
                 muted: Color::Rgb(138, 150, 170),
@@ -288,6 +292,129 @@ impl Palette {
                     Color::Rgb(254, 128, 25),
                 ],
             },
+            Theme::RosePine => Self {
+                text: Color::Rgb(224, 222, 244),
+                muted: Color::Rgb(144, 140, 170),
+                border: Color::Rgb(82, 79, 103),
+                accent: Color::Rgb(156, 207, 216),
+                warning: Color::Rgb(246, 193, 119),
+                hot: Color::Rgb(235, 111, 146),
+                success: Color::Rgb(49, 116, 143),
+                saved: Color::Rgb(196, 167, 231),
+                link: Color::Rgb(156, 207, 216),
+                quote: Color::Rgb(235, 188, 186),
+                code_fg: Color::Rgb(246, 193, 119),
+                code_bg: Color::Rgb(31, 29, 46),
+                selected_bg: Color::Rgb(38, 35, 58),
+                selected_bar: Color::Rgb(235, 111, 146),
+                selected_user_fg: Color::Rgb(25, 23, 36),
+                selected_user_bg: Color::Rgb(246, 193, 119),
+                op_fg: Color::Rgb(25, 23, 36),
+                op_bg: Color::Rgb(235, 111, 146),
+                banner_bg: Color::Rgb(25, 23, 36),
+                banner_fg: Color::Rgb(224, 222, 244),
+                ribbon_bg: Color::Rgb(31, 29, 46),
+                ribbon_fg: Color::Rgb(144, 140, 170),
+                chip_fg: Color::Rgb(25, 23, 36),
+                overlay_bg: Color::Rgb(25, 23, 36),
+                keycap_fg: Color::Rgb(235, 188, 186),
+                rails: [
+                    Color::Rgb(156, 207, 216),
+                    Color::Rgb(246, 193, 119),
+                    Color::Rgb(196, 167, 231),
+                    Color::Rgb(235, 188, 186),
+                    Color::Rgb(235, 111, 146),
+                ],
+                tag_colors: [
+                    Color::Rgb(156, 207, 216),
+                    Color::Rgb(246, 193, 119),
+                    Color::Rgb(196, 167, 231),
+                    Color::Rgb(235, 188, 186),
+                    Color::Rgb(235, 111, 146),
+                ],
+            },
+            Theme::Nord => Self {
+                text: Color::Rgb(236, 239, 244),
+                muted: Color::Rgb(147, 161, 182),
+                border: Color::Rgb(76, 86, 106),
+                accent: Color::Rgb(136, 192, 208),
+                warning: Color::Rgb(235, 203, 139),
+                hot: Color::Rgb(191, 97, 106),
+                success: Color::Rgb(163, 190, 140),
+                saved: Color::Rgb(180, 142, 173),
+                link: Color::Rgb(129, 161, 193),
+                quote: Color::Rgb(143, 188, 187),
+                code_fg: Color::Rgb(235, 203, 139),
+                code_bg: Color::Rgb(59, 66, 82),
+                selected_bg: Color::Rgb(67, 76, 94),
+                selected_bar: Color::Rgb(136, 192, 208),
+                selected_user_fg: Color::Rgb(46, 52, 64),
+                selected_user_bg: Color::Rgb(235, 203, 139),
+                op_fg: Color::Rgb(46, 52, 64),
+                op_bg: Color::Rgb(191, 97, 106),
+                banner_bg: Color::Rgb(46, 52, 64),
+                banner_fg: Color::Rgb(236, 239, 244),
+                ribbon_bg: Color::Rgb(59, 66, 82),
+                ribbon_fg: Color::Rgb(216, 222, 233),
+                chip_fg: Color::Rgb(46, 52, 64),
+                overlay_bg: Color::Rgb(46, 52, 64),
+                keycap_fg: Color::Rgb(136, 192, 208),
+                rails: [
+                    Color::Rgb(136, 192, 208),
+                    Color::Rgb(235, 203, 139),
+                    Color::Rgb(180, 142, 173),
+                    Color::Rgb(163, 190, 140),
+                    Color::Rgb(208, 135, 112),
+                ],
+                tag_colors: [
+                    Color::Rgb(136, 192, 208),
+                    Color::Rgb(163, 190, 140),
+                    Color::Rgb(180, 142, 173),
+                    Color::Rgb(235, 203, 139),
+                    Color::Rgb(208, 135, 112),
+                ],
+            },
+            Theme::Dracula => Self {
+                text: Color::Rgb(248, 248, 242),
+                muted: Color::Rgb(148, 163, 199),
+                border: Color::Rgb(98, 114, 164),
+                accent: Color::Rgb(139, 233, 253),
+                warning: Color::Rgb(241, 250, 140),
+                hot: Color::Rgb(255, 121, 198),
+                success: Color::Rgb(80, 250, 123),
+                saved: Color::Rgb(189, 147, 249),
+                link: Color::Rgb(139, 233, 253),
+                quote: Color::Rgb(189, 147, 249),
+                code_fg: Color::Rgb(255, 184, 108),
+                code_bg: Color::Rgb(52, 55, 70),
+                selected_bg: Color::Rgb(68, 71, 90),
+                selected_bar: Color::Rgb(255, 121, 198),
+                selected_user_fg: Color::Rgb(40, 42, 54),
+                selected_user_bg: Color::Rgb(241, 250, 140),
+                op_fg: Color::Rgb(40, 42, 54),
+                op_bg: Color::Rgb(255, 121, 198),
+                banner_bg: Color::Rgb(33, 34, 44),
+                banner_fg: Color::Rgb(248, 248, 242),
+                ribbon_bg: Color::Rgb(40, 42, 54),
+                ribbon_fg: Color::Rgb(205, 214, 244),
+                chip_fg: Color::Rgb(40, 42, 54),
+                overlay_bg: Color::Rgb(33, 34, 44),
+                keycap_fg: Color::Rgb(139, 233, 253),
+                rails: [
+                    Color::Rgb(139, 233, 253),
+                    Color::Rgb(255, 121, 198),
+                    Color::Rgb(189, 147, 249),
+                    Color::Rgb(80, 250, 123),
+                    Color::Rgb(255, 184, 108),
+                ],
+                tag_colors: [
+                    Color::Rgb(139, 233, 253),
+                    Color::Rgb(80, 250, 123),
+                    Color::Rgb(189, 147, 249),
+                    Color::Rgb(255, 184, 108),
+                    Color::Rgb(255, 121, 198),
+                ],
+            },
             Theme::Light => Self {
                 text: Color::Black,
                 muted: Color::Rgb(96, 104, 120),
@@ -412,6 +539,49 @@ impl Palette {
     }
 }
 
+/// Brand emblem (` >< pincer `) with a subtle 2-stop gradient in truecolor
+/// themes and crisp accessible contrast in `Theme::Ansi` / `high_contrast`.
+pub(super) fn brand_badge_spans(app: &App, palette: &Palette) -> Vec<Span<'static>> {
+    let text = " >< pincer ";
+    if app.high_contrast || app.theme == Theme::Ansi {
+        return vec![Span::styled(
+            text,
+            Style::default()
+                .fg(palette.chip_fg)
+                .bg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        )];
+    }
+    if let (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) = (palette.hot, palette.accent) {
+        let chars: Vec<char> = text.chars().collect();
+        let denom = chars.len().saturating_sub(1).max(1) as f32;
+        return chars
+            .into_iter()
+            .enumerate()
+            .map(|(i, ch)| {
+                let t = i as f32 / denom;
+                let r = (f32::from(r1) + (f32::from(r2) - f32::from(r1)) * t).round() as u8;
+                let g = (f32::from(g1) + (f32::from(g2) - f32::from(g1)) * t).round() as u8;
+                let b = (f32::from(b1) + (f32::from(b2) - f32::from(b1)) * t).round() as u8;
+                Span::styled(
+                    ch.to_string(),
+                    Style::default()
+                        .fg(palette.chip_fg)
+                        .bg(Color::Rgb(r, g, b))
+                        .add_modifier(Modifier::BOLD),
+                )
+            })
+            .collect();
+    }
+    vec![Span::styled(
+        text,
+        Style::default()
+            .fg(palette.chip_fg)
+            .bg(palette.accent)
+            .add_modifier(Modifier::BOLD),
+    )]
+}
+
 /// Chip styling that stays legible on the banner background in every theme.
 pub(super) fn chip_style(app: &App, palette: &Palette, background: Color) -> Style {
     if app.high_contrast {
@@ -450,7 +620,37 @@ pub(super) fn progress_bar_string(current: usize, total: usize, width: usize) ->
     format!("{}{}", "█".repeat(filled), "░".repeat(empty))
 }
 
+/// Renders a single line inside a fenced or indented code block with a left
+/// accent rail and subtle tinted code surface.
+pub(super) fn style_code_block_line(
+    text: &str,
+    search_query: Option<&str>,
+    match_style: Style,
+    palette: &Palette,
+) -> Line<'static> {
+    let code_style = Style::default().fg(palette.code_fg).bg(palette.code_bg);
+    let mut spans = vec![Span::styled(
+        "▎ ",
+        Style::default().fg(palette.warning).bg(palette.code_bg),
+    )];
+    if let Some(query) = search_query {
+        if !query.is_empty() {
+            spans.extend(highlight_matches_spans(
+                text,
+                query,
+                code_style,
+                match_style,
+            ));
+            return Line::from(spans);
+        }
+    }
+    spans.push(Span::styled(text.to_string(), code_style));
+    Line::from(spans)
+}
+
 /// Renders a single line of comment/article text with lightweight rich styling:
+/// - `#` / `##` / `###` markdown headings with distinct visual hierarchy
+/// - `- ` / `* ` / `• ` bullet list items with accented bullet glyph
 /// - `> blockquote` lines get a colored left bar and italic quote tint
 /// - `` `inline code` `` spans get a distinct fg/bg tint
 /// - `http://` / `https://` URLs get link color + underline
@@ -471,16 +671,43 @@ pub(super) fn style_rich_line(
     };
 
     let trimmed_start = text.trim_start();
-    if let Some(heading) = trimmed_start
+    if let Some((heading, heading_style)) = trimmed_start
         .strip_prefix("### ")
-        .or_else(|| trimmed_start.strip_prefix("## "))
-        .or_else(|| trimmed_start.strip_prefix("# "))
+        .map(|h| {
+            (
+                h,
+                apply_bg(
+                    Style::default()
+                        .fg(palette.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            )
+        })
+        .or_else(|| {
+            trimmed_start.strip_prefix("## ").map(|h| {
+                (
+                    h,
+                    apply_bg(
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                )
+            })
+        })
+        .or_else(|| {
+            trimmed_start.strip_prefix("# ").map(|h| {
+                (
+                    h,
+                    apply_bg(
+                        Style::default()
+                            .fg(palette.accent)
+                            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                    ),
+                )
+            })
+        })
     {
-        let heading_style = apply_bg(
-            Style::default()
-                .fg(palette.accent)
-                .add_modifier(Modifier::BOLD),
-        );
         if let Some(query) = search_query {
             if !query.is_empty() {
                 return Line::from(highlight_matches_spans(
@@ -515,6 +742,41 @@ pub(super) fn style_rich_line(
         } else {
             spans.push(Span::styled(quote_body.to_string(), quote_style));
         }
+        return Line::from(spans);
+    }
+
+    if let Some(bullet_body) = trimmed_start
+        .strip_prefix("- ")
+        .or_else(|| trimmed_start.strip_prefix("* "))
+        .or_else(|| trimmed_start.strip_prefix("• "))
+    {
+        let leading_spaces = text.len() - trimmed_start.len();
+        let indent = &text[..leading_spaces];
+        let mut spans = Vec::new();
+        if !indent.is_empty() {
+            spans.push(Span::styled(indent.to_string(), base));
+        }
+        spans.push(Span::styled(
+            "• ",
+            apply_bg(
+                Style::default()
+                    .fg(palette.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ));
+        if let Some(query) = search_query {
+            if !query.is_empty() {
+                spans.extend(highlight_matches_spans(
+                    bullet_body,
+                    query,
+                    base,
+                    match_style,
+                ));
+                return Line::from(spans);
+            }
+        }
+        let body_line = style_rich_line(bullet_body, base, row_bg, None, match_style, palette);
+        spans.extend(body_line.spans);
         return Line::from(spans);
     }
 

@@ -37,19 +37,19 @@ For internals — runtime loop, state machine, caching/prefetch, and concurrency
 ## Features
 
 - **Story feeds**: Lobsters (Hottest/Newest) + HN (Top/New/Ask/Show) + custom **RSS/Atom** feeds + a unified **All** feed that interleaves Lobsters & HN by rank; interactive clickable top feed tab bar (`1`-`8`, `B` Saved) and `Tab` cycling
-- **Story list views**: press `v` to toggle between **compact** (1-line) and **cozy** (2-line story cards with a left selection bar and aligned score column); press `w` on wide screens (`100+` cols) for a **live debounced split-pane preview** (story list + scrollable preview card that auto-fetches top comments or shows cached articles/self-posts); press `/` for live local filtering (`title`, `#tag`, domain, submitter) or `S` for **global HN Algolia search**; heat-colored scores (`▲`), italic domain cues, deterministic tag hues, and soft selection highlights
-- **Mouse & clipboard**: click feed tabs (`1`–`8`, `B`), scroll wheel in every view (including the split-pane preview), click/re-click stories to select/open, and press `y` anywhere to copy the current story, comment permalink, or lightbox image URL via OSC 52 (works natively in Ghostty, iTerm2, and over SSH)
+- **Story list views**: press `v` to toggle between **compact** (1-line) and **cozy** (2-line story cards with a left selection bar, aligned score column, and 3-cell heat micro-bar `▁▄▇`); press `w` on wide screens (`100+` cols) for a **live debounced split-pane preview** (story list + scrollable preview card that auto-fetches top comments or shows cached articles/self-posts); press `/` for live local filtering with inline match highlighting (`title`, `#tag`, domain, submitter) or `S` for **global HN Algolia search**; `[PDF]`/`[VID]`/`[TEXT]` content-type pills, animated shimmer skeleton loading, heat-colored scores (`▲`), italic domain cues, deterministic tag hues, and soft selection highlights
+- **Mouse & clipboard**: click feed tabs (`1`–`8`, `B`), scroll wheel in every view (including the split-pane preview and theme picker), click/re-click stories to select/open, press `y` anywhere to copy the current story, comment permalink, or lightbox image URL via OSC 52 (works natively in Ghostty, iTerm2, and over SSH), and enjoy transient bottom-right toast notifications (`✓ Copied`, `★ Saved`, `Theme: ...`)
 - **Navigation modes**: paged or infinite scroll (`m` toggles), with background prefetch and serve-while-revalidate caching
-- **Article & PDF reader**: press `a` to open the linked HTML article, plain-text post, or **PDF paper** (via `pdftotext` when installed or built-in pure-Rust PDF text extractor) inside a centered terminal column (capped at 86 cols on wide screens) with **inline terminal images** (auto-detected Kitty for Ghostty, iTerm2 inline images, Sixel, and universal halfblocks fallback), full-screen image lightbox (`i`), live toggle (`I`), **inline link picker (`L`)**, domain, estimated reading time, reading progress bar, and lightweight quote/code/link styling (readability extraction, cached; paywalled/JS-only/scanned sites show a clear recovery hint)
+- **Article & PDF reader**: press `a` to open the linked HTML article, plain-text post, or **PDF paper** (via `pdftotext` when installed or built-in pure-Rust PDF text extractor) inside a centered terminal column (capped at 86 cols on wide screens) with a scrollable hero metadata header (domain, word count, read time, images/links), dynamic remaining read time (`42% · ~2m left`), **inline terminal images** (auto-detected Kitty for Ghostty, iTerm2 inline images, Sixel, and universal halfblocks fallback), full-screen image lightbox (`i`), live toggle (`I`), **inline link picker (`L`)**, and rich typography (tinted code blocks with left accent rails, heading hierarchy, accented bullet points, quotes, and underlined links; cached; paywalled/JS-only/scanned sites show a clear recovery hint)
 - **Read tracking**: opening comments, the article, or the link/thread in a browser marks a story read (`✓` marker, dimmed title); `u` hides read stories; history and filter state persist across restarts
 - **Bookmarks**: `s` saves/unsaves the selected story and `B` opens the saved-stories view, persisted across restarts with enough metadata to browse offline
-- **Threaded comments** with rainbow vertical thread guide rails (`│`), `OP` author badge, true subtree folding (`z`, `▸ [collapsed] (+N replies)`), root/parent thread jumps (`J`/`K`/`P`), progressive loading progress gauge, and lightweight rich text (`>` blockquotes, `` `inline code` ``, underlined URLs)
+- **Threaded comments** with rainbow vertical thread guide rails (`│`) + connected `├─`/`└─` tree branches, subtle dashed root-thread dividers (`╌`), `OP` author badge, styled collapse pills (`▸ [collapsed] (+N replies)`), root/parent thread jumps (`J`/`K`/`P`), progressive loading progress gauge, and lightweight rich text (`>` blockquotes, `` `inline code` ``, bullets, underlined URLs)
 - **Comment tools**: search (`/`), next match (`n`), fold subtree (`z`), jump to next/prev root (`J`/`K`), jump to parent (`P`), high-score jump (`H`), inline link picker (`L`), copy permalink (`y`)
 - **Open in browser**:
   - story link (`o`)
   - comments thread (`b`)
   - selected comment permalink (`c`)
-- **Themes**: 7 built-in palettes — `dark` (default), `pincer`, `catppuccin`, `tokyo-night`, `gruvbox`, `light`, and `ansi` (strictly 16-color, zero RGB) — press `T` to cycle live or configure via file/env
+- **Themes & Visual Theme Picker**: 10 built-in palettes — `dark` (default), `pincer`, `catppuccin`, `tokyo-night`, `gruvbox`, `rose-pine`, `nord`, `dracula`, `light`, and `ansi` (strictly 16-color, zero RGB) — press `T` to open the live-preview Theme Picker modal with color swatches (`██ ██ ██ ██ ██`), or configure via file/env; subtle truecolor gradient on the `>< pincer` brand badge
 - **Performance behavior**:
   - non-blocking comment/article loading
   - progressive HN comment loading (quick preview, then full thread)
@@ -151,7 +151,7 @@ cargo build --release
 ### Global
 
 - `?` or `F1`: toggle help overlay (2-column on wide terminals, 1-column on narrow terminals)
-- `T`: cycle color theme live
+- `T`: open visual theme picker (`j`/`k`/`T` live-preview, `Enter` apply, `Esc` cancel)
 - `m`: toggle navigation mode
 - `p`: toggle profiling info in status line
 - `q`: quit
@@ -167,7 +167,7 @@ The app separates navigation into orthogonal, type-safe state axes:
 | `View` | `List`, `Comments`, `Article` | Active primary screen |
 | `ListSource` | `Feed`, `Bookmarks`, `GlobalSearch` | Story collection backing `View::List` (mutually exclusive) |
 | `SearchMode` | `List`, `Global`, `Comments`, `Article` | Optional active search/filter input prompt |
-| `Overlay` | `Help`, `LinkPicker`, `ImageLightbox`, `None` | Top-most modal overlay with strict precedence (`Help > LinkPicker > ImageLightbox > None`) |
+| `Overlay` | `Help`, `ThemePicker`, `LinkPicker`, `ImageLightbox`, `None` | Top-most modal overlay with strict precedence (`Help > ThemePicker > LinkPicker > ImageLightbox > None`) |
 
 Transitions are intentionally simple:
 
@@ -256,7 +256,7 @@ Supported values:
 - `"plain"`
 - `startup.feed`: `"all"`, `"hottest"`, `"newest"`, `"hn-top"`, `"hn-new"`, `"hn-ask"`, `"hn-show"`, `"rss"`
 - `startup.nav_mode`: `"paged"` (default), `"infinite"`
-- `ui.theme`: `"dark"` (default), `"pincer"`, `"catppuccin"`, `"tokyo-night"`, `"gruvbox"`, `"light"`, `"ansi"` (16-color only)
+- `ui.theme`: `"dark"` (default), `"pincer"`, `"catppuccin"`, `"tokyo-night"`, `"gruvbox"`, `"rose-pine"`, `"nord"`, `"dracula"`, `"light"`, `"ansi"` (16-color only)
 - `ui.density`: `"compact"` (default), `"cozy"`
 - `ui.images`: `true` (default), `false`
 - `ui.split_pane`: `false` (default), `true`
@@ -298,10 +298,13 @@ Built-in themes:
 - `catppuccin` — Catppuccin Mocha palette
 - `tokyo-night` — Tokyo Night palette
 - `gruvbox` — Gruvbox Dark palette
+- `rose-pine` — Rosé Pine muted pine, rose love, and foam palette
+- `nord` — Nord Arctic frost blue and aurora palette
+- `dracula` — Dracula vibrant purple, cyan, and pink palette
 - `light` — dark-on-light palette for light terminals
 - `ansi` — strictly 16 ANSI colors (zero truecolor RGB) so the UI follows your terminal's own palette
 
-Cycle themes live at any time with `T`, or override at startup with `PINCER_THEME=dark|pincer|catppuccin|tokyo-night|gruvbox|light|ansi`. Toggle list density with `v` or set `PINCER_DENSITY=compact|cozy`.
+Press `T` at any time to open the live-preview Theme Picker modal, or override at startup with `PINCER_THEME=dark|pincer|catppuccin|tokyo-night|gruvbox|rose-pine|nord|dracula|light|ansi`. Toggle list density with `v` or set `PINCER_DENSITY=compact|cozy`.
 
 ---
 

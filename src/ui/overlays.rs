@@ -1,5 +1,6 @@
 use super::theme::{rounded_block, Palette};
-use crate::app::App;
+use crate::app::{App, StatusLevel};
+use crate::config::Theme;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Rect},
     style::{Modifier, Style},
@@ -7,6 +8,7 @@ use ratatui::{
     widgets::{Clear, List, ListItem, ListState, Paragraph},
     Frame,
 };
+use unicode_width::UnicodeWidthStr;
 
 pub(super) fn draw_link_picker(f: &mut Frame, app: &App, palette: &Palette) {
     if app.link_picker_links.is_empty() {
@@ -215,7 +217,7 @@ pub(super) fn draw_help_overlay(f: &mut Frame, app: &App, palette: &Palette) {
         help_row("Esc / Backspace", "Clear filter / return to list", palette),
         Line::from(""),
         help_section("Appearance & Global", palette),
-        help_row("T", "Cycle color theme live", palette),
+        help_row("T", "Open visual theme picker", palette),
         help_row("m / p / ? / q", "Mode / profile / help / quit", palette),
     ];
 
@@ -248,7 +250,7 @@ pub(super) fn draw_help_overlay(f: &mut Frame, app: &App, palette: &Palette) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "  (dark | pincer | catppuccin | tokyo-night | gruvbox | light | ansi)  •  Density: ",
+                "  (10 palettes — press T to pick)  •  Density: ",
                 Style::default().fg(palette.muted),
             ),
             Span::styled(
@@ -260,6 +262,159 @@ pub(super) fn draw_help_overlay(f: &mut Frame, app: &App, palette: &Palette) {
         ]),
     ];
     f.render_widget(Paragraph::new(footer_lines).style(panel_style), sections[1]);
+}
+
+pub(super) fn draw_theme_picker(f: &mut Frame, app: &App, palette: &Palette) {
+    let area = centered_rect(64, 68, f.area());
+    f.render_widget(Clear, area);
+
+    let selected = Theme::ALL.iter().position(|&t| t == app.theme).unwrap_or(0);
+    let total = Theme::ALL.len();
+
+    let title_line = Line::from(vec![
+        Span::styled(
+            " Theme Picker ",
+            Style::default()
+                .fg(palette.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!("({}/{total}) ", selected + 1),
+            Style::default().fg(palette.muted),
+        ),
+    ]);
+    let bottom_line = Line::from(vec![
+        Span::styled(
+            " j/k / T ",
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("preview · ", Style::default().fg(palette.muted)),
+        Span::styled(
+            "Enter ",
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("apply · ", Style::default().fg(palette.muted)),
+        Span::styled(
+            "Esc ",
+            Style::default()
+                .fg(palette.keycap_fg)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled("cancel ", Style::default().fg(palette.muted)),
+    ])
+    .right_aligned();
+
+    let block = rounded_block(palette)
+        .title(title_line)
+        .title_bottom(bottom_line)
+        .style(Style::default().bg(palette.overlay_bg).fg(palette.text));
+
+    // Stay strictly 16-color when the active theme is ANSI or high contrast.
+    let no_rgb_swatches = app.high_contrast || app.theme == Theme::Ansi;
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let items: Vec<ListItem> = Theme::ALL
+        .iter()
+        .enumerate()
+        .map(|(i, &theme)| {
+            let is_sel = i == selected;
+            let bar = if is_sel {
+                Span::styled("▎", Style::default().fg(palette.selected_bar))
+            } else {
+                Span::raw(" ")
+            };
+            let marker = if is_sel { "● " } else { "  " };
+            let swatch_pal = if no_rgb_swatches {
+                Palette::for_theme(Theme::Ansi, app.high_contrast)
+            } else {
+                Palette::for_theme(theme, false)
+            };
+            let mut spans = vec![
+                bar,
+                Span::styled(
+                    marker,
+                    Style::default()
+                        .fg(palette.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("{:<12}", theme.as_str()),
+                    Style::default()
+                        .fg(if is_sel { palette.accent } else { palette.text })
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::raw(" "),
+                Span::styled("██", Style::default().fg(swatch_pal.accent)),
+                Span::styled("██", Style::default().fg(swatch_pal.hot)),
+                Span::styled("██", Style::default().fg(swatch_pal.warning)),
+                Span::styled("██", Style::default().fg(swatch_pal.success)),
+                Span::styled("██", Style::default().fg(swatch_pal.saved)),
+            ];
+            if inner_width >= 48 {
+                spans.push(Span::styled(
+                    format!("  {}", theme.description()),
+                    Style::default().fg(palette.muted),
+                ));
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    let mut state = ListState::default();
+    state.select(Some(selected));
+    let list = List::new(items)
+        .block(block)
+        .highlight_style(Style::default().bg(palette.selected_bg));
+    f.render_stateful_widget(list, area, &mut state);
+}
+
+pub(super) fn draw_toast(f: &mut Frame, app: &App, palette: &Palette) {
+    let Some((msg, level)) = app.active_toast() else {
+        return;
+    };
+    let size = f.area();
+    if size.width < 28 || size.height < 8 {
+        return;
+    }
+    let (icon, accent) = match level {
+        StatusLevel::Success => ("✓", palette.success),
+        StatusLevel::Warning => ("!", palette.warning),
+        StatusLevel::Error => ("✕", palette.hot),
+        StatusLevel::Loading => ("…", palette.warning),
+        StatusLevel::Info => ("●", palette.accent),
+    };
+    let text = format!(" {icon} {msg} ");
+    let max_inner = size.width.saturating_sub(6) as usize;
+    let display: String = if text.width() > max_inner {
+        text.chars()
+            .take(max_inner.saturating_sub(1))
+            .collect::<String>()
+            + "…"
+    } else {
+        text
+    };
+    let box_w = (display.width() as u16)
+        .saturating_add(2)
+        .min(size.width.saturating_sub(2));
+    let box_h = 3u16;
+    let x = size.x + size.width.saturating_sub(box_w + 2);
+    // Anchor inside the content pane, 1 row above its bottom border so
+    // bottom-right progress pills and list counters stay unobstructed.
+    let y = size.y + size.height.saturating_sub(box_h + 3);
+    let rect = Rect::new(x, y, box_w, box_h);
+    f.render_widget(Clear, rect);
+    let block = rounded_block(palette)
+        .border_style(Style::default().fg(accent))
+        .style(Style::default().bg(palette.overlay_bg));
+    let p = Paragraph::new(Line::from(Span::styled(
+        display,
+        Style::default().fg(accent).add_modifier(Modifier::BOLD),
+    )))
+    .block(block);
+    f.render_widget(p, rect);
 }
 
 pub(super) fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {

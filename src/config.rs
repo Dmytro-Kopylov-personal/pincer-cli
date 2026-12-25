@@ -113,6 +113,12 @@ pub enum Theme {
     TokyoNight,
     /// Gruvbox Dark palette.
     Gruvbox,
+    /// Rosé Pine dark palette.
+    RosePine,
+    /// Nord Arctic dark palette.
+    Nord,
+    /// Dracula dark palette.
+    Dracula,
     /// Dark-on-light scheme for light terminals.
     Light,
     /// Restricts the UI to the 16 ANSI terminal colors (no truecolor RGB).
@@ -120,12 +126,15 @@ pub enum Theme {
 }
 
 impl Theme {
-    pub const ALL: [Theme; 7] = [
+    pub const ALL: [Theme; 10] = [
         Self::Dark,
         Self::Pincer,
         Self::Catppuccin,
         Self::TokyoNight,
         Self::Gruvbox,
+        Self::RosePine,
+        Self::Nord,
+        Self::Dracula,
         Self::Light,
         Self::Ansi,
     ];
@@ -137,8 +146,26 @@ impl Theme {
             Self::Catppuccin => "catppuccin",
             Self::TokyoNight => "tokyo-night",
             Self::Gruvbox => "gruvbox",
+            Self::RosePine => "rose-pine",
+            Self::Nord => "nord",
+            Self::Dracula => "dracula",
             Self::Light => "light",
             Self::Ansi => "ansi",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Dark => "Crisp slate dark with cyan & coral accents",
+            Self::Pincer => "Signature lobster coral & sunset amber",
+            Self::Catppuccin => "Catppuccin Mocha pastel dark",
+            Self::TokyoNight => "Deep indigo neon night",
+            Self::Gruvbox => "Warm retro earthy dark",
+            Self::RosePine => "Muted pine, rose love & foam",
+            Self::Nord => "Arctic frost blue & aurora tones",
+            Self::Dracula => "Vibrant purple, cyan & pink",
+            Self::Light => "Clean ink-on-paper for light terminals",
+            Self::Ansi => "Strictly 16 ANSI colors (zero RGB)",
         }
     }
 
@@ -161,10 +188,13 @@ impl FromStr for Theme {
             "catppuccin" | "mocha" | "catppuccin-mocha" => Ok(Self::Catppuccin),
             "tokyo-night" | "tokyonight" | "tokyo" => Ok(Self::TokyoNight),
             "gruvbox" | "gruvbox-dark" => Ok(Self::Gruvbox),
+            "rose-pine" | "rosepine" | "rose" => Ok(Self::RosePine),
+            "nord" => Ok(Self::Nord),
+            "dracula" => Ok(Self::Dracula),
             "light" => Ok(Self::Light),
             "ansi" | "ansi16" | "ansi-16" | "16" => Ok(Self::Ansi),
             _ => Err(format!(
-                "unknown theme '{s}' (expected 'dark', 'pincer', 'catppuccin', 'tokyo-night', 'gruvbox', 'light', or 'ansi')"
+                "unknown theme '{s}' (expected 'dark', 'pincer', 'catppuccin', 'tokyo-night', 'gruvbox', 'rose-pine', 'nord', 'dracula', 'light', or 'ansi')"
             )),
         }
     }

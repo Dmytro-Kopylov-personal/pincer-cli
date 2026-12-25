@@ -111,7 +111,7 @@ pub(super) fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &
     let end = (start + content_height).min(total);
 
     let mut window: Vec<Line> = Vec::with_capacity(end.saturating_sub(start));
-    for span in &layout.spans {
+    for (span_pos, span) in layout.spans.iter().enumerate() {
         let block_start = span.start;
         let block_end = span.start + span.block_lines();
         if block_end <= start {
@@ -123,6 +123,11 @@ pub(super) fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &
         let actual_index = span.index;
         let c = &app.comments[actual_index];
         let depth = c.depth.min(MAX_THREAD_INDENT_LEVEL);
+        let next_depth = layout
+            .spans
+            .get(span_pos + 1)
+            .and_then(|next| app.comments.get(next.index))
+            .map(|nc| nc.depth.min(MAX_THREAD_INDENT_LEVEL));
         let selected = actual_index == app.comment_selected;
         let marker = if selected { "▶ " } else { "  " };
         let row_bg = if selected {
@@ -165,8 +170,13 @@ pub(super) fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &
                     with_row_bg(Style::default().fg(palette.rail_color(level))),
                 ));
             }
+            let connector = if next_depth.is_none_or(|nd| nd < depth) {
+                "└─"
+            } else {
+                "├─"
+            };
             header_spans.push(Span::styled(
-                "↳ ",
+                connector,
                 with_row_bg(Style::default().fg(palette.rail_color(depth - 1))),
             ));
         }
@@ -235,12 +245,11 @@ pub(super) fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &
                 let mut collapsed_spans: Vec<Span> = Vec::new();
                 push_body_rails(&mut collapsed_spans, depth, selected, row_bg, palette);
                 collapsed_spans.push(Span::styled(
-                    format!("▸ [collapsed]{suffix}"),
-                    with_row_bg(
-                        Style::default()
-                            .fg(palette.accent)
-                            .add_modifier(Modifier::ITALIC),
-                    ),
+                    format!(" ▸ [collapsed]{suffix} "),
+                    Style::default()
+                        .fg(palette.warning)
+                        .bg(palette.ribbon_bg)
+                        .add_modifier(Modifier::BOLD),
                 ));
                 window.push(apply_sel(Line::from(collapsed_spans)));
             } else if let Some(wrapped) = app.wrapped_comment_lines(actual_index) {
@@ -262,7 +271,15 @@ pub(super) fn draw_comments(f: &mut Frame, app: &mut App, area: Rect, palette: &
             }
         }
         if slice_end == total_rows {
-            window.push(apply_sel(Line::from("")));
+            if next_depth == Some(0) {
+                let divider_len = inner_width.saturating_sub(4).clamp(8, 72);
+                window.push(Line::from(Span::styled(
+                    format!("  {}", "╌".repeat(divider_len)),
+                    Style::default().fg(palette.border),
+                )));
+            } else {
+                window.push(apply_sel(Line::from("")));
+            }
         }
     }
 

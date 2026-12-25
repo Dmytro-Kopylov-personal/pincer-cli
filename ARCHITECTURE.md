@@ -328,7 +328,7 @@ stateDiagram-v2
 | Screen | `View` | `List`, `Comments`, `Article` |
 | List backing store | `ListSource` | `Feed`, `Bookmarks`, `GlobalSearch` (mutually exclusive) |
 | Active search prompt | `Option<SearchMode>` | `List`, `Global`, `Comments`, `Article` |
-| Top-most modal | `Overlay` | `Help > LinkPicker > ImageLightbox > None` |
+| Top-most modal | `Overlay` | `Help > ThemePicker > LinkPicker > ImageLightbox > None` |
 | Shutdown | `bool` (`quitting`) | Signals terminal teardown |
 
 `App::current_view()`, `App::is_search_mode()`, and `App::active_overlay()` are
@@ -340,8 +340,8 @@ keyboard/mouse/paste dispatch ([`src/main.rs`](src/main.rs)).
 Help (`help_visible: bool`) is orthogonal to both `view` and `search_mode`, so
 toggling `?` twice (or pressing `Esc`) restores the exact underlying screen and
 search prompt. `App::active_overlay()` enforces strict modal precedence
-(`Help > LinkPicker > ImageLightbox > None`) consistently across rendering and
-input handlers.
+(`Help > ThemePicker > LinkPicker > ImageLightbox > None`) consistently across
+rendering and input handlers.
 
 ### List sources (`ListSource`)
 

@@ -150,7 +150,7 @@ fn all_themes_cycle_and_render_and_ansi_stays_16_color_everywhere() {
         t = t.cycle();
     }
     assert_eq!(t, Theme::Dark, "cycle must wrap back to start");
-    assert_eq!(seen.len(), 7);
+    assert_eq!(seen.len(), 10);
 
     for theme in Theme::ALL {
         let mut app = App::new();
@@ -161,6 +161,19 @@ fn all_themes_cycle_and_render_and_ansi_stays_16_color_everywhere() {
         if theme == Theme::Ansi {
             assert_no_rgb(&buf, "cozy list");
         }
+
+        // Theme picker and toast must also stay strictly 16-color in ANSI mode.
+        app.show_toast(pincer_cli::app::StatusLevel::Success, "Copied story URL");
+        let toast_buf = render(&mut app, 120, 28);
+        if theme == Theme::Ansi {
+            assert_no_rgb(&toast_buf, "toast");
+        }
+        app.open_theme_picker();
+        let picker_buf = render(&mut app, 120, 28);
+        if theme == Theme::Ansi {
+            assert_no_rgb(&picker_buf, "theme picker");
+        }
+        app.confirm_theme_picker();
 
         app.set_current_story(sample_story());
         app.enter_comments_view();
@@ -197,4 +210,109 @@ fn assert_no_rgb(buf: &Buffer, label: &str) {
             }
         }
     }
+}
+
+#[test]
+fn extra_visual_flare_badges_skeleton_theme_picker_toast_and_reader_blocks() {
+    let mut app = App::new();
+    // 1. Skeleton loader renders shimmer lines while loading an empty list
+    app.stories_loading = true;
+    let loading_text = rendered_text(&render(&mut app, 100, 22));
+    assert!(loading_text.contains("Loading stories..."));
+    assert!(loading_text.contains('━'));
+    app.stories_loading = false;
+
+    // 2. Content-type badges ([PDF], [VID], [TEXT]), Cozy heat meter, and list search highlight
+    let mut pdf_story = sample_story();
+    pdf_story.short_id = "pdf1".to_string();
+    pdf_story.title = "Rust Formal Verification Paper".to_string();
+    pdf_story.url = "https://arxiv.org/pdf/2601.00001.pdf".to_string();
+    pdf_story.score = 220;
+
+    let mut vid_story = sample_story();
+    vid_story.short_id = "vid1".to_string();
+    vid_story.title = "Conference Talk on Rust Async".to_string();
+    vid_story.url = "https://youtu.be/dQw4w9WgXcQ".to_string();
+    vid_story.score = 45;
+
+    let mut ask_story = sample_story();
+    ask_story.short_id = "ask1".to_string();
+    ask_story.title = "Ask HN: Best Rust TUI crates?".to_string();
+    ask_story.url = "https://news.ycombinator.com/item?id=ask1".to_string();
+    ask_story.comments_url = ask_story.url.clone();
+    ask_story.description_plain = "Looking for recommendations".to_string();
+
+    app.stories = vec![pdf_story, vid_story, ask_story];
+    app.list_density = ListDensity::Cozy;
+    app.list_search_query = Some("rust".to_string());
+    let list_text = rendered_text(&render(&mut app, 130, 24));
+    assert!(list_text.contains("[PDF]"));
+    assert!(list_text.contains("[VID]"));
+    assert!(list_text.contains("[TEXT]"));
+    assert!(list_text.contains("▂▅█"));
+
+    // 3. Visual theme picker live-previews and reverts cleanly on cancel
+    app.open_theme_picker();
+    let picker_text = rendered_text(&render(&mut app, 110, 28));
+    assert!(picker_text.contains("Theme Picker"));
+    assert!(picker_text.contains("rose-pine"));
+    assert!(picker_text.contains("nord"));
+    assert!(picker_text.contains("dracula"));
+    assert!(picker_text.contains("██"));
+    app.step_theme_picker(1);
+    assert_eq!(app.theme, Theme::Pincer);
+    app.cancel_theme_picker();
+    assert_eq!(app.theme, Theme::Dark);
+
+    // 4. Floating toast notification renders above the footer
+    app.show_toast(pincer_cli::app::StatusLevel::Success, "Saved story");
+    let toast_text = rendered_text(&render(&mut app, 110, 24));
+    assert!(toast_text.contains("✓ Saved story"));
+
+    // 5. Article hero header, dynamic ETA, fenced code blocks, and bullets
+    let story = sample_story();
+    app.set_current_story(story.clone());
+    app.begin_article(Feed::Hottest, story.short_id, story.title);
+    let body = format!(
+        "# Heading One\n\n- Bullet item\n\n```rust\nfn main() {{}}\n```\n\n{}",
+        "prose word ".repeat(300)
+    );
+    app.load_article_text("Building a Fast Terminal UI in Rust".to_string(), body);
+    let art_text = rendered_text(&render(&mut app, 120, 28));
+    assert!(art_text.contains("words"));
+    assert!(art_text.contains("left") || art_text.contains("done"));
+    assert!(art_text.contains("─── rust ───"));
+    assert!(art_text.contains("• Bullet item"));
+
+    // 6. Connected comment tree rails (├─ / └─) and dashed root thread divider (╌)
+    app.enter_comments_view();
+    app.comments = vec![
+        Comment {
+            short_id: "r1".to_string(),
+            comment_plain: "first root".to_string(),
+            score: 10,
+            depth: 0,
+            commenting_user: "alice".to_string(),
+            is_deleted: false,
+        },
+        Comment {
+            short_id: "c1".to_string(),
+            comment_plain: "child reply".to_string(),
+            score: 5,
+            depth: 1,
+            commenting_user: "bob".to_string(),
+            is_deleted: false,
+        },
+        Comment {
+            short_id: "r2".to_string(),
+            comment_plain: "second root".to_string(),
+            score: 8,
+            depth: 0,
+            commenting_user: "carol".to_string(),
+            is_deleted: false,
+        },
+    ];
+    let comments_text = rendered_text(&render(&mut app, 100, 24));
+    assert!(comments_text.contains("└─"));
+    assert!(comments_text.contains('╌'));
 }

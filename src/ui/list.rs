@@ -1,10 +1,10 @@
-use super::theme::{rounded_block, story_domain, Palette};
-use crate::api::{Feed, Source};
+use super::theme::{highlight_matches_spans, rounded_block, story_domain, Palette};
+use crate::api::{Feed, Source, Story};
 use crate::app::{App, ListSource, NavMode};
 use crate::config::ListDensity;
 use ratatui::{
     layout::{Constraint, Direction, Layout, Margin, Rect},
-    style::{Modifier, Style},
+    style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{
         List, ListItem, ListState, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
@@ -12,6 +12,120 @@ use ratatui::{
     Frame,
 };
 use unicode_width::UnicodeWidthStr;
+
+/// Content-type pill shown on PDFs, video links, and self-posts so users know
+/// what `a` will open before pressing it.
+fn story_content_badge(story: &Story, palette: &Palette) -> Option<(&'static str, Color)> {
+    if let Ok(parsed) = url::Url::parse(&story.url) {
+        if parsed.path().to_ascii_lowercase().ends_with(".pdf") {
+            return Some(("[PDF]", palette.hot));
+        }
+        if let Some(host) = parsed.host_str() {
+            let clean = host.strip_prefix("www.").unwrap_or(host);
+            if matches!(
+                clean,
+                "youtube.com"
+                    | "youtu.be"
+                    | "m.youtube.com"
+                    | "vimeo.com"
+                    | "twitch.tv"
+                    | "nebula.tv"
+            ) {
+                return Some(("[VID]", palette.saved));
+            }
+        }
+    }
+    let is_self_post = !story.description_plain.trim().is_empty()
+        && (story.url.is_empty()
+            || story.url == story.comments_url
+            || story.url.contains("news.ycombinator.com/item"));
+    if is_self_post {
+        return Some(("[TEXT]", palette.success));
+    }
+    None
+}
+
+/// Compact 3-cell vertical bar heat meter aligned underneath the Cozy score column.
+fn score_heat_meter(score: i32) -> &'static str {
+    if score >= 200 {
+        "▂▅█"
+    } else if score >= 100 {
+        "▁▄▇"
+    } else if score >= 30 {
+        "▁▃ "
+    } else if score > 0 {
+        "▁  "
+    } else {
+        "   "
+    }
+}
+
+/// Returns the first non-`#tag` search term from `app.list_search_query` for
+/// inline match highlighting in story titles and domains.
+fn active_list_highlight_term(app: &App) -> Option<&str> {
+    app.list_search_query
+        .as_deref()?
+        .split_whitespace()
+        .find(|term| !term.starts_with('#') && !term.is_empty())
+}
+
+fn push_highlighted_text(
+    spans: &mut Vec<Span<'static>>,
+    text: &str,
+    base: Style,
+    query: Option<&str>,
+    palette: &Palette,
+) {
+    if let Some(q) = query {
+        let match_style = Style::default()
+            .fg(palette.chip_fg)
+            .bg(palette.warning)
+            .add_modifier(Modifier::BOLD);
+        spans.extend(highlight_matches_spans(text, q, base, match_style));
+    } else {
+        spans.push(Span::styled(text.to_string(), base));
+    }
+}
+
+/// Animated skeleton shimmer lines rendered while waiting for a feed or search
+/// response on an empty pane.
+fn build_skeleton_lines(
+    header_msg: String,
+    frame_count: u64,
+    inner_width: usize,
+    inner_height: usize,
+    palette: &Palette,
+) -> Vec<Line<'static>> {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(" {header_msg}"),
+            Style::default()
+                .fg(palette.warning)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+    ];
+    const TITLE_RATIOS: [usize; 7] = [62, 78, 54, 70, 84, 58, 66];
+    let rows_available = inner_height.saturating_sub(2) / 2;
+    let bar_max = inner_width.saturating_sub(10).clamp(12, 72);
+    let wave_row = (frame_count as usize / 2) % TITLE_RATIOS.len();
+    for (i, &ratio) in TITLE_RATIOS.iter().take(rows_available.min(7)).enumerate() {
+        let bar_len = (bar_max * ratio / 100).max(8);
+        let meta_len = (bar_len / 2).max(6);
+        let pulse = i == wave_row;
+        let title_color = if pulse { palette.muted } else { palette.border };
+        let meta_color = palette.border;
+        lines.push(Line::from(vec![
+            Span::styled("  ▲··  ", Style::default().fg(title_color)),
+            Span::styled("━".repeat(bar_len), Style::default().fg(title_color)),
+        ]));
+        lines.push(Line::from(vec![
+            Span::raw("       "),
+            Span::styled("╌".repeat(meta_len), Style::default().fg(meta_color)),
+        ]));
+    }
+    lines
+}
 
 pub(super) fn draw_list(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     if app.split_pane && area.width >= 100 {
@@ -97,17 +211,33 @@ fn draw_list_pane(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
     };
 
     if visible.is_empty() {
-        let msg = if app.is_global_search_view() {
-            if app.global_search_loading {
+        let is_loading = (app.is_global_search_view() && app.global_search_loading)
+            || (!app.is_global_search_view() && !app.is_bookmarks_view() && app.stories_loading);
+        if is_loading {
+            let header_msg = if app.is_global_search_view() {
                 format!(
                     "{} Searching Hacker News for \"{}\"...",
                     app.spinner_char(),
                     app.global_search_query.as_deref().unwrap_or("")
                 )
             } else {
-                "No Hacker News stories matched your query. Press S to search again or Esc to return."
-                    .to_string()
-            }
+                format!("{} Loading stories...", app.spinner_char())
+            };
+            let skeleton = build_skeleton_lines(
+                header_msg,
+                app.frame_count,
+                area.width.saturating_sub(2) as usize,
+                area.height.saturating_sub(2) as usize,
+                palette,
+            );
+            let loading_widget =
+                Paragraph::new(skeleton).block(rounded_block(palette).title(title_line));
+            f.render_widget(loading_widget, area);
+            return;
+        }
+        let msg = if app.is_global_search_view() {
+            "No Hacker News stories matched your query. Press S to search again or Esc to return."
+                .to_string()
         } else if let Some(ref query) = app.list_search_query {
             format!("No stories match filter \"{query}\". Press Esc to clear filter.")
         } else if app.is_bookmarks_view() {
@@ -116,8 +246,6 @@ fn draw_list_pane(f: &mut Frame, app: &mut App, area: Rect, palette: &Palette) {
             } else {
                 "No bookmarks available in this view.".to_string()
             }
-        } else if app.stories_loading {
-            format!("{} Loading stories...", app.spinner_char())
         } else if app.feed == Feed::Rss && crate::api::custom_rss_feeds().is_empty() {
             "No custom RSS feeds configured.\n\nAdd a \"feeds\" array to ~/.config/pincer-cli/config.json:\n  \"feeds\": [{ \"name\": \"Rust Blog\", \"url\": \"https://blog.rust-lang.org/feed.xml\" }]"
                 .to_string()
@@ -492,19 +620,20 @@ fn draw_story_preview(f: &mut Frame, app: &mut App, area: Rect, palette: &Palett
     }
 }
 
-fn build_compact_story_items<'a>(
-    app: &'a App,
+fn build_compact_story_items(
+    app: &App,
     visible: &[usize],
     selected_idx: usize,
     inner_width: usize,
     palette: &Palette,
-) -> Vec<ListItem<'a>> {
+) -> Vec<ListItem<'static>> {
+    let highlight_term = active_list_highlight_term(app);
     let mut items = Vec::with_capacity(visible.len());
     for (row_pos, &index) in visible.iter().enumerate() {
         let s = &app.active_stories()[index];
         let read = app.is_story_read(s);
         let is_selected = row_pos == selected_idx;
-        let mut spans = Vec::new();
+        let mut spans: Vec<Span<'static>> = Vec::new();
         let mut prefix_width = 0usize;
 
         if app.feed.is_mixed() || app.is_bookmarks_view() {
@@ -541,7 +670,7 @@ fn build_compact_story_items<'a>(
         if is_selected && !read {
             title_style = title_style.add_modifier(Modifier::BOLD);
         }
-        spans.push(Span::styled(s.title.as_str(), title_style));
+        push_highlighted_text(&mut spans, &s.title, title_style, highlight_term, palette);
 
         let mut remaining = inner_width.saturating_sub(prefix_width + s.title.width());
 
@@ -564,17 +693,29 @@ fn build_compact_story_items<'a>(
             spans.push(Span::styled(score_text, palette.score_style(s.score)));
         }
 
+        // Content-type badge ([PDF], [VID], [TEXT])
+        if let Some((badge, badge_color)) = story_content_badge(s, palette) {
+            let badge_text = format!("  {badge}");
+            if badge_text.width() <= remaining {
+                remaining = remaining.saturating_sub(badge_text.width());
+                spans.push(Span::styled(
+                    badge_text,
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
+
         // Source domain cue
         if let Some(domain) = story_domain(&s.url) {
             let dom_text = format!("  ({domain})");
             if dom_text.width() <= remaining {
                 remaining = remaining.saturating_sub(dom_text.width());
-                spans.push(Span::styled(
-                    dom_text,
-                    Style::default()
-                        .fg(palette.muted)
-                        .add_modifier(Modifier::ITALIC),
-                ));
+                let dom_style = Style::default()
+                    .fg(palette.muted)
+                    .add_modifier(Modifier::ITALIC);
+                push_highlighted_text(&mut spans, &dom_text, dom_style, highlight_term, palette);
             }
         }
 
@@ -604,13 +745,14 @@ fn build_compact_story_items<'a>(
     items
 }
 
-fn build_cozy_story_items<'a>(
-    app: &'a App,
+fn build_cozy_story_items(
+    app: &App,
     visible: &[usize],
     selected_idx: usize,
     inner_width: usize,
     palette: &Palette,
-) -> Vec<ListItem<'a>> {
+) -> Vec<ListItem<'static>> {
+    let highlight_term = active_list_highlight_term(app);
     let mut items = Vec::with_capacity(visible.len());
     for (row_pos, &index) in visible.iter().enumerate() {
         let s = &app.active_stories()[index];
@@ -622,8 +764,8 @@ fn build_cozy_story_items<'a>(
             Span::raw(" ")
         };
 
-        // Line 1: [bar] ▲ 142  [L] ✓★ Title  (domain.com)
-        let mut line1: Vec<Span> = Vec::new();
+        // Line 1: [bar] ▲ 142  [L] ✓★ Title  [PDF]  (domain.com)
+        let mut line1: Vec<Span<'static>> = Vec::new();
         line1.push(bar_span.clone());
         let score_col = format!(" ▲{:>3}  ", s.score);
         let mut used1 = 1 + score_col.width();
@@ -661,26 +803,39 @@ fn build_cozy_story_items<'a>(
         if is_selected && !read {
             title_style = title_style.add_modifier(Modifier::BOLD);
         }
-        line1.push(Span::styled(s.title.as_str(), title_style));
+        push_highlighted_text(&mut line1, &s.title, title_style, highlight_term, palette);
         used1 += s.title.width();
 
-        let remaining1 = inner_width.saturating_sub(used1);
-        if let Some(domain) = story_domain(&s.url) {
-            let dom_text = format!("  ({domain})");
-            if dom_text.width() <= remaining1 {
+        let mut remaining1 = inner_width.saturating_sub(used1);
+        if let Some((badge, badge_color)) = story_content_badge(s, palette) {
+            let badge_text = format!("  {badge}");
+            if badge_text.width() <= remaining1 {
+                remaining1 = remaining1.saturating_sub(badge_text.width());
                 line1.push(Span::styled(
-                    dom_text,
+                    badge_text,
                     Style::default()
-                        .fg(palette.muted)
-                        .add_modifier(Modifier::ITALIC),
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD),
                 ));
             }
         }
+        if let Some(domain) = story_domain(&s.url) {
+            let dom_text = format!("  ({domain})");
+            if dom_text.width() <= remaining1 {
+                let dom_style = Style::default()
+                    .fg(palette.muted)
+                    .add_modifier(Modifier::ITALIC);
+                push_highlighted_text(&mut line1, &dom_text, dom_style, highlight_term, palette);
+            }
+        }
 
-        // Line 2: [bar]        [tag1] [tag2]  ·  12 comments  ·  by alice
-        let mut line2: Vec<Span> = Vec::new();
+        // Line 2: [bar]  ▁▄▇   [tag1] [tag2] · 12 comments · by alice
+        let mut line2: Vec<Span<'static>> = Vec::new();
         line2.push(bar_span);
-        line2.push(Span::raw("       "));
+        line2.push(Span::styled(
+            format!("  {}  ", score_heat_meter(s.score)),
+            palette.score_style(s.score),
+        ));
         let mut used2 = 8usize;
         let mut need_sep = false;
 

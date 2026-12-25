@@ -4,6 +4,16 @@ All notable changes to this project are documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **Visual flare & UI polish**:
+  - **3 new palettes** (`rose-pine`, `nord`, `dracula` — 10 total) plus a live-preview **Visual Theme Picker modal (`T`)** with palette color swatches (`██`), keyboard/mouse preview, `Enter` apply, and `Esc` revert.
+  - **Transient floating toast notifications** anchored above the footer for quick feedback (`✓ Copied`, `★ Saved`, `Theme`, `Density`, `Split preview`, `Unread filter`, `Images`).
+  - **Story list cues**: `[PDF]` / `[VID]` / `[TEXT]` content-type badges, inline search match highlighting when filtering with `/`, 3-cell vertical heat micro-bars (`▁▄▇`) in Cozy mode, and an animated shimmer skeleton loader on empty loading panes.
+  - **Article reader typography**: scrollable 2-row hero metadata band (domain, word count, read time, images/links + divider rule), dynamic remaining reading time (`42% · ~2m left`), tinted fenced/indented code blocks with left accent rails (`▎`), distinct `H1`/`H2`/`H3` heading styling, and accented bullet list markers (`•`).
+  - **Comments tree polish**: connected `├─`/`└─` thread branch connectors, faint dashed horizontal dividers (`╌`) between top-level root threads, and styled collapse count pills (`▸ [collapsed] (+N replies)`).
+  - **Subtle truecolor brand gradient** on the `>< pincer` badge (preserving strict 16-color `ansi` and `high_contrast` accessibility).
+
 ### Security
 
 - **SSRF & network hardening**: enforced public-IP validation on URLs, redirects, and resolved DNS addresses via `PublicOnlyResolver` backed by a bounded DNS worker pool (with dropped-future cancellation), bypassed proxy env vars (`no_proxy`) on untrusted article/image/RSS fetches, blocked HTTPS-to-HTTP downgrade redirects and cross-host API redirects, and rejected userinfo credentials and non-public IPv4/IPv6 ranges (including CGNAT, ULA, link-local, metadata, 6to4, Teredo, and NAT64).

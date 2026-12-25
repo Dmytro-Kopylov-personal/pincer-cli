@@ -16,7 +16,7 @@ bookmarks; persistence; and CI/release workflows.
 - **Bookmarks**: `s` saves/unsaves the selected story and `B` toggles a saved-stories view that is browsable without a network request; bookmarks persist in `state.json`.
 - **Comments view**: threaded rendering with rainbow vertical thread rails (`│`), capped indentation, `OP` submitter badge, collapsed reply counts, progressive HN loading bar, lightweight rich text (`>` quotes, `` `code` ``, underlined URLs), selected-row highlighting, slim scrollbar, comment permalink open (`c`), collapse/expand toggle (`z`), in-thread search (`/` + Enter), next search hit (`n`), and jump to next high-score comment (`H`). Comments/article requests are pinned to the story that was opened, so filtering or selection changes cannot retarget them.
 - **Browser actions**: story link (`o`), story comments (`b`), selected comment permalink (`c`) with explicit status/error feedback.
-- **Themes**: 7 built-in palettes (`dark`, `pincer`, `catppuccin`, `tokyo-night`, `gruvbox`, `light`, and strictly 16-color `ansi`) selectable via config, `PINCER_THEME`, or live cycling (`T`); high contrast remains a separate override.
+- **Themes**: 10 built-in palettes (`dark`, `pincer`, `catppuccin`, `tokyo-night`, `gruvbox`, `rose-pine`, `nord`, `dracula`, `light`, and strictly 16-color `ansi`) selectable via config, `PINCER_THEME`, or the live-preview Visual Theme Picker modal (`T`); high contrast remains a separate override.
 - **Performance improvements**:
   - comments/article load in background threads (UI stays responsive),
   - progressive HN comment loading (first chunk, then full thread),
@@ -31,7 +31,7 @@ bookmarks; persistence; and CI/release workflows.
   - status/help line adapts for search mode input,
   - source visibility chips in the top banner (Lobsters, HN, All, or Saved view), with text tokens so source never relies on color.
 - **Flow model**:
-  - orthogonal state axes (`View`, `ListSource`, `SearchMode`, `Overlay`, `quitting`) eliminate conflicting boolean states and enforce unified modal precedence (`Help > LinkPicker > ImageLightbox > None`),
+  - orthogonal state axes (`View`, `ListSource`, `SearchMode`, `Overlay`, `quitting`) eliminate conflicting boolean states and enforce unified modal precedence (`Help > ThemePicker > LinkPicker > ImageLightbox > None`),
   - loading/error/browser actions remain request-ID-correlated background effects on bounded `WorkerPool` lanes (`pincer-io` and `pincer-bg`).
 - **Accessibility**:
   - explicit mode visibility in the status area (`SEARCH: ...` prompt while entering comment/article search),
