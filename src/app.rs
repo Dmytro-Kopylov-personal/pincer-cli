@@ -3,7 +3,7 @@ use crate::api::{
     sanitize_story, story_key, ArticleImage, ArticleLink, ArticleText, Comment, Feed, Story,
     StoryDetail,
 };
-use crate::cache::CachedStories;
+use crate::cache::{BoundedCache, CachedStories};
 use crate::config::{ListDensity, Theme};
 use image::DynamicImage;
 use ratatui::layout::Size;
@@ -45,24 +45,34 @@ pub enum View {
     Article,
 }
 
-/// Explicit UI flow for the terminal app.
+/// Which backing collection the story list pane currently displays.
+/// Making this an enum instead of parallel booleans guarantees that bookmarks
+/// and global search results can never be active at the same time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ListSource {
+    #[default]
+    Feed,
+    Bookmarks,
+    GlobalSearch,
+}
+
+/// Active interactive text-input prompt, orthogonal to the help overlay.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AppFlowState {
+pub enum SearchMode {
     List,
-    SearchingList,
-    SearchingGlobal,
+    Global,
     Comments,
-    SearchingComments,
     Article,
-    SearchingArticle,
-    HelpList,
-    HelpSearchingList,
-    HelpSearchingGlobal,
-    HelpComments,
-    HelpSearchingComments,
-    HelpArticle,
-    HelpSearchingArticle,
-    Quitting,
+}
+
+/// Single-source-of-truth top-most modal overlay with strict precedence:
+/// `Help > LinkPicker > ImageLightbox > None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    None,
+    Help,
+    LinkPicker,
+    ImageLightbox,
 }
 
 /// Interactive hit-test regions recorded during rendering for mouse support.
@@ -200,12 +210,15 @@ pub struct App {
     read_order: VecDeque<String>,
     /// Saved stories, persisted across restarts.
     pub bookmarks: Vec<Story>,
-    /// Whether the list view currently shows bookmarks instead of the feed.
-    pub bookmarks_view: bool,
-    /// Selection to restore when leaving the bookmarks view.
+    /// Which story collection the list view currently displays.
+    pub list_source: ListSource,
+    /// Selection to restore when leaving bookmarks or global search view.
     feed_selected: usize,
     pub stories_loading: bool,
-    flow: AppFlowState,
+    view: View,
+    search_mode: Option<SearchMode>,
+    help_visible: bool,
+    quitting: bool,
     pub comments: Vec<Comment>,
     pub comment_selected: usize,
     pub comments_loading: bool,
@@ -260,9 +273,7 @@ pub struct App {
     /// images are enabled so `Picker::halfblocks()` does not mutate tmux
     /// `allow-passthrough` when images are disabled or non-TTY.
     pub picker: Option<Picker>,
-    image_cache: HashMap<String, DynamicImage>,
-    image_cache_order: VecDeque<String>,
-    image_cache_bytes: usize,
+    image_cache: BoundedCache<String, DynamicImage>,
     /// Top line of the visible article window.
     pub article_scroll: usize,
     /// Number of text rows visible in the article viewport (set by the UI
@@ -270,12 +281,9 @@ pub struct App {
     pub article_viewport: usize,
     /// Active search query in the article view, if any.
     pub article_active_search: Option<String>,
-    article_cache: HashMap<String, ArticleText>,
-    article_cache_order: VecDeque<String>,
-    comments_cache: HashMap<String, StoryDetail>,
-    comments_cache_order: VecDeque<String>,
-    preview_comments_cache: HashMap<String, StoryDetail>,
-    preview_comments_cache_order: VecDeque<String>,
+    article_cache: BoundedCache<String, ArticleText>,
+    comments_cache: BoundedCache<String, StoryDetail>,
+    preview_comments_cache: BoundedCache<String, StoryDetail>,
     wrapped_comments_width: Option<usize>,
     wrapped_comments: Vec<Vec<String>>,
     collapsed_comment_ids: HashSet<String>,
@@ -287,7 +295,6 @@ pub struct App {
     /// Global HN Algolia search results (`S` in List view).
     pub global_search_query: Option<String>,
     pub global_search_results: Vec<Story>,
-    pub global_search_view: bool,
     pub global_search_loading: bool,
     /// Whether split-pane preview mode is enabled on wide terminals (`w` toggles).
     pub split_pane: bool,
@@ -316,8 +323,7 @@ pub struct App {
     pub background_refreshing: bool,
     /// Recently viewed story keys (`<source>:<short_id>`), newest first.
     pub recent_story_keys: Vec<String>,
-    stories_cache: HashMap<(Feed, u32), CachedStories>,
-    stories_cache_order: VecDeque<(Feed, u32)>,
+    stories_cache: BoundedCache<(Feed, u32), CachedStories>,
     prefetch_started_feeds: HashMap<Feed, (u32, Instant)>,
     filtered_indices_cache: Vec<usize>,
     filtered_indices_dirty: bool,
@@ -337,10 +343,13 @@ impl App {
             read_story_keys: HashSet::new(),
             read_order: VecDeque::new(),
             bookmarks: Vec::new(),
-            bookmarks_view: false,
+            list_source: ListSource::Feed,
             feed_selected: 0,
             stories_loading: false,
-            flow: AppFlowState::List,
+            view: View::List,
+            search_mode: None,
+            help_visible: false,
+            quitting: false,
             comments: Vec::new(),
             comment_selected: 0,
             comments_loading: false,
@@ -376,18 +385,17 @@ impl App {
             link_picker_selected: 0,
             images_enabled: true,
             picker: None,
-            image_cache: HashMap::new(),
-            image_cache_order: VecDeque::new(),
-            image_cache_bytes: 0,
+            image_cache: BoundedCache::with_byte_budget(
+                IMAGE_CACHE_CAPACITY,
+                IMAGE_CACHE_MAX_BYTES,
+                image_approx_bytes,
+            ),
             article_scroll: 0,
             article_viewport: 1,
             article_active_search: None,
-            article_cache: HashMap::new(),
-            article_cache_order: VecDeque::new(),
-            comments_cache: HashMap::new(),
-            comments_cache_order: VecDeque::new(),
-            preview_comments_cache: HashMap::new(),
-            preview_comments_cache_order: VecDeque::new(),
+            article_cache: BoundedCache::new(ARTICLE_CACHE_CAPACITY),
+            comments_cache: BoundedCache::new(COMMENTS_CACHE_CAPACITY),
+            preview_comments_cache: BoundedCache::new(COMMENTS_CACHE_CAPACITY),
             wrapped_comments_width: None,
             wrapped_comments: Vec::new(),
             collapsed_comment_ids: HashSet::new(),
@@ -396,7 +404,6 @@ impl App {
             list_search_query: None,
             global_search_query: None,
             global_search_results: Vec::new(),
-            global_search_view: false,
             global_search_loading: false,
             split_pane: false,
             preview_scroll: 0,
@@ -419,8 +426,7 @@ impl App {
             pending_refresh: false,
             background_refreshing: false,
             recent_story_keys: Vec::new(),
-            stories_cache: HashMap::new(),
-            stories_cache_order: VecDeque::new(),
+            stories_cache: BoundedCache::new(STORIES_CACHE_CAPACITY),
             prefetch_started_feeds: HashMap::new(),
             feed_states: HashMap::new(),
             filtered_indices_cache: Vec::new(),
@@ -431,15 +437,41 @@ impl App {
         }
     }
 
+    #[must_use]
+    pub fn is_bookmarks_view(&self) -> bool {
+        self.list_source == ListSource::Bookmarks
+    }
+
+    #[must_use]
+    pub fn is_global_search_view(&self) -> bool {
+        self.list_source == ListSource::GlobalSearch
+    }
+
+    #[must_use]
+    pub fn is_feed_view(&self) -> bool {
+        self.list_source == ListSource::Feed
+    }
+
+    #[must_use]
+    pub fn active_overlay(&self) -> Overlay {
+        if self.help_visible {
+            Overlay::Help
+        } else if self.link_picker_open {
+            Overlay::LinkPicker
+        } else if self.image_lightbox_open && self.view == View::Article {
+            Overlay::ImageLightbox
+        } else {
+            Overlay::None
+        }
+    }
+
     /// The raw story collection backing the list view.
     #[must_use]
     pub fn active_stories(&self) -> &[Story] {
-        if self.bookmarks_view {
-            &self.bookmarks
-        } else if self.global_search_view {
-            &self.global_search_results
-        } else {
-            &self.stories
+        match self.list_source {
+            ListSource::Bookmarks => &self.bookmarks,
+            ListSource::GlobalSearch => &self.global_search_results,
+            ListSource::Feed => &self.stories,
         }
     }
 
@@ -449,7 +481,7 @@ impl App {
     #[must_use]
     pub fn visible_story_indices(&self) -> Vec<usize> {
         let stories = self.active_stories();
-        let filter_unread = !self.bookmarks_view && self.hide_read;
+        let filter_unread = !self.is_bookmarks_view() && self.hide_read;
         let query = self.list_search_query.as_deref();
         if !filter_unread && query.is_none() {
             return (0..stories.len()).collect();
@@ -468,7 +500,7 @@ impl App {
     #[must_use]
     pub fn visible_story_count(&self) -> usize {
         let stories = self.active_stories();
-        let filter_unread = !self.bookmarks_view && self.hide_read;
+        let filter_unread = !self.is_bookmarks_view() && self.hide_read;
         let query = self.list_search_query.as_deref();
         if !filter_unread && query.is_none() {
             return stories.len();
@@ -485,7 +517,7 @@ impl App {
     /// Maps the visible-list selection onto the active story collection.
     fn selected_story_index(&self) -> Option<usize> {
         let stories = self.active_stories();
-        let filter_unread = !self.bookmarks_view && self.hide_read;
+        let filter_unread = !self.is_bookmarks_view() && self.hide_read;
         let query = self.list_search_query.as_deref();
         if !filter_unread && query.is_none() {
             return (self.selected < stories.len()).then_some(self.selected);
@@ -502,8 +534,12 @@ impl App {
     }
 
     pub fn start_list_search(&mut self) {
-        if matches!(self.flow, AppFlowState::List) {
-            self.flow = AppFlowState::SearchingList;
+        if self.view == View::List
+            && !self.help_visible
+            && !self.quitting
+            && self.search_mode.is_none()
+        {
+            self.search_mode = Some(SearchMode::List);
             self.search_input = self.list_search_query.clone().unwrap_or_default();
             self.needs_redraw = true;
         }
@@ -523,20 +559,16 @@ impl App {
 
     pub fn apply_list_search(&mut self) {
         self.sync_live_list_search();
-        self.flow = match self.flow {
-            AppFlowState::SearchingList => AppFlowState::List,
-            AppFlowState::HelpSearchingList => AppFlowState::HelpList,
-            flow => flow,
-        };
+        if self.search_mode == Some(SearchMode::List) {
+            self.search_mode = None;
+        }
         self.needs_redraw = true;
     }
 
     pub fn clear_list_search(&mut self) {
-        self.flow = match self.flow {
-            AppFlowState::SearchingList => AppFlowState::List,
-            AppFlowState::HelpSearchingList => AppFlowState::HelpList,
-            flow => flow,
-        };
+        if self.search_mode == Some(SearchMode::List) {
+            self.search_mode = None;
+        }
         self.search_input.clear();
         self.list_search_query = None;
         self.clamp_list_selection();
@@ -556,26 +588,25 @@ impl App {
     }
 
     pub fn is_global_search_input(&self) -> bool {
-        matches!(
-            self.flow,
-            AppFlowState::SearchingGlobal | AppFlowState::HelpSearchingGlobal
-        )
+        self.search_mode == Some(SearchMode::Global)
     }
 
     pub fn start_global_search(&mut self) {
-        if matches!(self.flow, AppFlowState::List) {
-            self.flow = AppFlowState::SearchingGlobal;
+        if self.view == View::List
+            && !self.help_visible
+            && !self.quitting
+            && self.search_mode.is_none()
+        {
+            self.search_mode = Some(SearchMode::Global);
             self.search_input = self.global_search_query.clone().unwrap_or_default();
             self.needs_redraw = true;
         }
     }
 
     pub fn cancel_global_search(&mut self) {
-        self.flow = match self.flow {
-            AppFlowState::SearchingGlobal => AppFlowState::List,
-            AppFlowState::HelpSearchingGlobal => AppFlowState::HelpList,
-            flow => flow,
-        };
+        if self.search_mode == Some(SearchMode::Global) {
+            self.search_mode = None;
+        }
         self.search_input.clear();
         self.needs_redraw = true;
     }
@@ -610,12 +641,13 @@ impl App {
     }
 
     pub fn begin_global_search_fetch(&mut self, query: String) {
-        if !self.global_search_view && !self.bookmarks_view {
+        if self.list_source == ListSource::Feed {
             self.feed_selected = self.selected;
         }
-        self.flow = AppFlowState::List;
-        self.bookmarks_view = false;
-        self.global_search_view = true;
+        self.view = View::List;
+        self.search_mode = None;
+        self.help_visible = false;
+        self.list_source = ListSource::GlobalSearch;
         self.global_search_loading = true;
         self.global_search_query = Some(query.clone());
         self.global_search_results.clear();
@@ -655,8 +687,8 @@ impl App {
     }
 
     pub fn leave_global_search_view(&mut self) {
-        if self.global_search_view {
-            self.global_search_view = false;
+        if self.list_source == ListSource::GlobalSearch {
+            self.list_source = ListSource::Feed;
             self.global_search_loading = false;
             let max = self.visible_story_count().saturating_sub(1);
             self.selected = self.feed_selected.min(max);
@@ -835,7 +867,7 @@ impl App {
             .position(|saved| same_story(saved, &story))
         {
             self.bookmarks.remove(index);
-            if self.bookmarks_view {
+            if self.is_bookmarks_view() {
                 self.clamp_list_selection();
             }
             self.needs_redraw = true;
@@ -853,35 +885,33 @@ impl App {
     }
 
     /// Enters/leaves the bookmarks view, remembering the feed selection.
-    /// Mutually exclusive with `global_search_view` so both cannot be active.
+    /// `ListSource` guarantees bookmarks and global search are mutually exclusive.
     pub fn toggle_bookmarks_view(&mut self) -> bool {
-        self.bookmarks_view = !self.bookmarks_view;
-        if self.bookmarks_view {
-            if self.global_search_view {
-                // Keep the original `feed_selected` saved before entering global search.
-                self.global_search_view = false;
-                self.global_search_loading = false;
-            } else {
-                self.feed_selected = self.selected;
-            }
-            self.selected = 0;
-        } else {
+        if self.list_source == ListSource::Bookmarks {
+            self.list_source = ListSource::Feed;
             let max = self.visible_story_count().saturating_sub(1);
             self.selected = self.feed_selected.min(max);
+        } else {
+            if self.list_source == ListSource::Feed {
+                self.feed_selected = self.selected;
+            }
+            self.global_search_loading = false;
+            self.list_source = ListSource::Bookmarks;
+            self.selected = 0;
         }
         self.preview_scroll = 0;
         self.needs_redraw = true;
-        self.bookmarks_view
+        self.is_bookmarks_view()
     }
 
     /// Selection to persist: the feed selection is what matters when the user
     /// quits while browsing bookmarks or global HN search results.
     #[must_use]
     pub fn feed_selection(&self) -> usize {
-        if self.bookmarks_view || self.global_search_view {
-            self.feed_selected
-        } else {
+        if self.list_source == ListSource::Feed {
             self.selected
+        } else {
+            self.feed_selected
         }
     }
 
@@ -974,7 +1004,9 @@ impl App {
         self.article_scroll = 0;
         self.article_active_search = None;
         self.search_input.clear();
-        self.flow = AppFlowState::Article;
+        self.view = View::Article;
+        self.search_mode = None;
+        self.help_visible = false;
         self.needs_redraw = true;
     }
 
@@ -1025,7 +1057,9 @@ impl App {
         self.link_picker_open = false;
         self.article_scroll = 0;
         self.clear_article_loading();
-        self.flow = AppFlowState::Article;
+        self.view = View::Article;
+        self.search_mode = None;
+        self.help_visible = false;
         self.needs_redraw = true;
     }
 
@@ -1082,36 +1116,11 @@ impl App {
 
     #[must_use]
     pub fn cached_image(&self, url: &str) -> Option<DynamicImage> {
-        self.image_cache.get(url).cloned()
+        self.image_cache.get(&url.to_string()).cloned()
     }
 
     pub fn cache_image(&mut self, url: String, image: DynamicImage) {
-        let img_bytes = image_approx_bytes(&image);
-        if let Some(prev) = self.image_cache.remove(&url) {
-            self.image_cache_bytes = self
-                .image_cache_bytes
-                .saturating_sub(image_approx_bytes(&prev));
-            self.image_cache_order.retain(|existing| existing != &url);
-        }
-        if img_bytes > IMAGE_CACHE_MAX_BYTES {
-            return;
-        }
-        self.image_cache.insert(url.clone(), image);
-        self.image_cache_order.push_back(url);
-        self.image_cache_bytes = self.image_cache_bytes.saturating_add(img_bytes);
-        while self.image_cache_order.len() > IMAGE_CACHE_CAPACITY
-            || self.image_cache_bytes > IMAGE_CACHE_MAX_BYTES
-        {
-            if let Some(evicted) = self.image_cache_order.pop_front() {
-                if let Some(old) = self.image_cache.remove(&evicted) {
-                    self.image_cache_bytes = self
-                        .image_cache_bytes
-                        .saturating_sub(image_approx_bytes(&old));
-                }
-            } else {
-                break;
-            }
-        }
+        self.image_cache.insert(url, image);
     }
 
     pub fn set_article_image_loading(&mut self, idx: usize) {
@@ -1330,24 +1339,12 @@ impl App {
     }
 
     pub fn cache_article(&mut self, feed: Feed, short_id: String, article: ArticleText) {
-        let key = story_key(feed, &short_id);
-        if self.article_cache.contains_key(&key) {
-            self.article_cache_order.retain(|id| id != &key);
-        }
-        self.article_cache.insert(key.clone(), article);
-        self.article_cache_order.push_back(key);
-
-        while self.article_cache_order.len() > ARTICLE_CACHE_CAPACITY {
-            if let Some(evicted) = self.article_cache_order.pop_front() {
-                self.article_cache.remove(&evicted);
-            }
-        }
+        self.article_cache
+            .insert(story_key(feed, &short_id), article);
     }
 
     pub fn invalidate_article_cache(&mut self, feed: Feed, short_id: &str) {
-        let key = story_key(feed, short_id);
-        self.article_cache.remove(&key);
-        self.article_cache_order.retain(|id| id != &key);
+        self.article_cache.remove(&story_key(feed, short_id));
     }
 
     /// Wraps the article text and expands inline image markers for the current
@@ -1473,8 +1470,12 @@ impl App {
     }
 
     pub fn start_article_search(&mut self) {
-        if matches!(self.flow, AppFlowState::Article) {
-            self.flow = AppFlowState::SearchingArticle;
+        if self.view == View::Article
+            && !self.help_visible
+            && !self.quitting
+            && self.search_mode.is_none()
+        {
+            self.search_mode = Some(SearchMode::Article);
             self.search_input = self.article_active_search.clone().unwrap_or_default();
             self.needs_redraw = true;
         }
@@ -1483,11 +1484,9 @@ impl App {
     pub fn apply_article_search(&mut self) {
         let query = self.search_input.trim().to_lowercase();
         self.article_active_search = if query.is_empty() { None } else { Some(query) };
-        self.flow = match self.flow {
-            AppFlowState::SearchingArticle => AppFlowState::Article,
-            AppFlowState::HelpSearchingArticle => AppFlowState::HelpArticle,
-            flow => flow,
-        };
+        if self.search_mode == Some(SearchMode::Article) {
+            self.search_mode = None;
+        }
         if let Some(first) = self.article_matching_lines().first().copied() {
             self.article_scroll = first;
         }
@@ -1495,11 +1494,9 @@ impl App {
     }
 
     pub fn clear_article_search(&mut self) {
-        self.flow = match self.flow {
-            AppFlowState::SearchingArticle => AppFlowState::Article,
-            AppFlowState::HelpSearchingArticle => AppFlowState::HelpArticle,
-            flow => flow,
-        };
+        if self.search_mode == Some(SearchMode::Article) {
+            self.search_mode = None;
+        }
         self.search_input.clear();
         self.needs_redraw = true;
     }
@@ -1563,57 +1560,26 @@ impl App {
 
     #[must_use]
     pub fn current_view(&self) -> View {
-        match self.flow {
-            AppFlowState::List
-            | AppFlowState::SearchingList
-            | AppFlowState::SearchingGlobal
-            | AppFlowState::HelpList
-            | AppFlowState::HelpSearchingList
-            | AppFlowState::HelpSearchingGlobal => View::List,
-            AppFlowState::Comments
-            | AppFlowState::SearchingComments
-            | AppFlowState::HelpComments
-            | AppFlowState::HelpSearchingComments => View::Comments,
-            AppFlowState::Article
-            | AppFlowState::SearchingArticle
-            | AppFlowState::HelpArticle
-            | AppFlowState::HelpSearchingArticle => View::Article,
-            AppFlowState::Quitting => View::List,
+        if self.quitting {
+            View::List
+        } else {
+            self.view
         }
     }
 
     #[must_use]
     pub fn is_help_visible(&self) -> bool {
-        matches!(
-            self.flow,
-            AppFlowState::HelpList
-                | AppFlowState::HelpSearchingList
-                | AppFlowState::HelpSearchingGlobal
-                | AppFlowState::HelpComments
-                | AppFlowState::HelpSearchingComments
-                | AppFlowState::HelpArticle
-                | AppFlowState::HelpSearchingArticle
-        )
+        !self.quitting && self.help_visible
     }
 
     #[must_use]
     pub fn is_search_mode(&self) -> bool {
-        matches!(
-            self.flow,
-            AppFlowState::SearchingList
-                | AppFlowState::HelpSearchingList
-                | AppFlowState::SearchingGlobal
-                | AppFlowState::HelpSearchingGlobal
-                | AppFlowState::SearchingComments
-                | AppFlowState::HelpSearchingComments
-                | AppFlowState::SearchingArticle
-                | AppFlowState::HelpSearchingArticle
-        )
+        !self.quitting && self.search_mode.is_some()
     }
 
     #[must_use]
     pub fn is_quitting(&self) -> bool {
-        matches!(self.flow, AppFlowState::Quitting)
+        self.quitting
     }
 
     pub fn move_selection(&mut self, delta: i32) {
@@ -1814,8 +1780,7 @@ impl App {
     pub fn needs_more_stories(&self) -> bool {
         let visible = self.visible_story_count();
         self.nav_mode == NavMode::Infinite
-            && !self.bookmarks_view
-            && !self.global_search_view
+            && self.is_feed_view()
             && self.feed != Feed::Rss
             && visible > 0
             && !self.stories_loading
@@ -1829,8 +1794,7 @@ impl App {
     #[must_use]
     pub fn should_preload_next_page(&self, prefetch_max_pages: u32) -> bool {
         self.nav_mode == NavMode::Infinite
-            && !self.bookmarks_view
-            && !self.global_search_view
+            && self.is_feed_view()
             && self.feed != Feed::Rss
             && !self.stories.is_empty()
             && !self.stories_loading
@@ -1900,16 +1864,7 @@ impl App {
     }
 
     pub fn cache_stories_entry(&mut self, feed: Feed, page: u32, entry: CachedStories) {
-        // Update insertion order (move to back if exists)
-        self.stories_cache_order.retain(|k| k != &(feed, page));
-        self.stories_cache_order.push_back((feed, page));
         self.stories_cache.insert((feed, page), entry);
-        // Evict oldest entries when over capacity
-        while self.stories_cache_order.len() > STORIES_CACHE_CAPACITY {
-            if let Some(evicted) = self.stories_cache_order.pop_front() {
-                self.stories_cache.remove(&evicted);
-            }
-        }
     }
 
     /// Returns `true` if a prefetch up to `target_max_page` should be spawned
@@ -1933,7 +1888,6 @@ impl App {
     pub fn invalidate_feed_story_cache(&mut self, feed: Feed) {
         self.stories_cache
             .retain(|(cached_feed, _), _| *cached_feed != feed);
-        self.stories_cache_order.retain(|(f, _)| *f != feed);
         self.prefetch_started_feeds.remove(&feed);
         self.feed_states.remove(&feed);
     }
@@ -1957,7 +1911,6 @@ impl App {
 
     pub fn invalidate_page_cache(&mut self, feed: Feed, page: u32) {
         self.stories_cache.remove(&(feed, page));
-        self.stories_cache_order.retain(|k| *k != (feed, page));
     }
 
     pub fn clear_comments_loading(&mut self) {
@@ -1999,7 +1952,9 @@ impl App {
         self.story_detail_title = loading_title;
         self.comments.clear();
         self.clear_wrapped_comments();
-        self.flow = AppFlowState::Comments;
+        self.view = View::Comments;
+        self.search_mode = None;
+        self.help_visible = false;
         self.status = String::from("Loading comments...");
         self.mark_filtered_indices_dirty();
         self.comments_version = self.comments_version.wrapping_add(1);
@@ -2014,7 +1969,9 @@ impl App {
             .comment_selected
             .min(self.comments.len().saturating_sub(1));
         self.clear_wrapped_comments();
-        self.flow = AppFlowState::Comments;
+        self.view = View::Comments;
+        self.search_mode = None;
+        self.help_visible = false;
         self.clear_comments_loading();
         self.status = format!("{} comments", self.comments.len());
         self.mark_filtered_indices_dirty();
@@ -2033,7 +1990,9 @@ impl App {
             previous_selected.min(self.comments.len() - 1)
         };
         self.clear_wrapped_comments();
-        self.flow = AppFlowState::Comments;
+        self.view = View::Comments;
+        self.search_mode = None;
+        self.help_visible = false;
         self.mark_filtered_indices_dirty();
         self.comments_version = self.comments_version.wrapping_add(1);
         self.needs_redraw = true;
@@ -2045,18 +2004,8 @@ impl App {
     }
 
     pub fn cache_story_detail(&mut self, feed: Feed, short_id: String, detail: StoryDetail) {
-        let key = story_key(feed, &short_id);
-        if self.comments_cache.contains_key(&key) {
-            self.comments_cache_order.retain(|id| id != &key);
-        }
-        self.comments_cache.insert(key.clone(), detail);
-        self.comments_cache_order.push_back(key);
-
-        while self.comments_cache_order.len() > COMMENTS_CACHE_CAPACITY {
-            if let Some(evicted_id) = self.comments_cache_order.pop_front() {
-                self.comments_cache.remove(&evicted_id);
-            }
-        }
+        self.comments_cache
+            .insert(story_key(feed, &short_id), detail);
     }
 
     #[must_use]
@@ -2069,25 +2018,14 @@ impl App {
     }
 
     pub fn cache_preview_detail(&mut self, feed: Feed, short_id: String, detail: StoryDetail) {
-        let key = story_key(feed, &short_id);
-        if self.preview_comments_cache.contains_key(&key) {
-            self.preview_comments_cache_order.retain(|id| id != &key);
-        }
-        self.preview_comments_cache.insert(key.clone(), detail);
-        self.preview_comments_cache_order.push_back(key);
-        while self.preview_comments_cache_order.len() > COMMENTS_CACHE_CAPACITY {
-            if let Some(evicted_id) = self.preview_comments_cache_order.pop_front() {
-                self.preview_comments_cache.remove(&evicted_id);
-            }
-        }
+        self.preview_comments_cache
+            .insert(story_key(feed, &short_id), detail);
     }
 
     pub fn invalidate_story_cache(&mut self, feed: Feed, short_id: &str) {
         let key = story_key(feed, short_id);
         self.comments_cache.remove(&key);
-        self.comments_cache_order.retain(|id| id != &key);
         self.preview_comments_cache.remove(&key);
-        self.preview_comments_cache_order.retain(|id| id != &key);
     }
 
     #[must_use]
@@ -2320,8 +2258,12 @@ impl App {
     }
 
     pub fn start_search_mode(&mut self) {
-        if matches!(self.flow, AppFlowState::Comments) {
-            self.flow = AppFlowState::SearchingComments;
+        if self.view == View::Comments
+            && !self.help_visible
+            && !self.quitting
+            && self.search_mode.is_none()
+        {
+            self.search_mode = Some(SearchMode::Comments);
             self.search_input = self.active_search.clone().unwrap_or_default();
             self.needs_redraw = true;
         }
@@ -2330,11 +2272,9 @@ impl App {
     pub fn apply_search(&mut self) {
         let query = self.search_input.trim().to_lowercase();
         self.active_search = if query.is_empty() { None } else { Some(query) };
-        self.flow = match self.flow {
-            AppFlowState::SearchingComments => AppFlowState::Comments,
-            AppFlowState::HelpSearchingComments => AppFlowState::HelpComments,
-            flow => flow,
-        };
+        if self.search_mode == Some(SearchMode::Comments) {
+            self.search_mode = None;
+        }
         self.mark_filtered_indices_dirty();
         if let Some(first) = self.filtered_comment_indices().first().copied() {
             self.comment_selected = first;
@@ -2344,11 +2284,9 @@ impl App {
     }
 
     pub fn clear_search_mode(&mut self) {
-        self.flow = match self.flow {
-            AppFlowState::SearchingComments => AppFlowState::Comments,
-            AppFlowState::HelpSearchingComments => AppFlowState::HelpComments,
-            flow => flow,
-        };
+        if self.search_mode == Some(SearchMode::Comments) {
+            self.search_mode = None;
+        }
         self.search_input.clear();
         self.needs_redraw = true;
     }
@@ -2399,28 +2337,16 @@ impl App {
     }
 
     pub fn toggle_help(&mut self) {
-        self.flow = match self.flow {
-            AppFlowState::List => AppFlowState::HelpList,
-            AppFlowState::SearchingList => AppFlowState::HelpSearchingList,
-            AppFlowState::SearchingGlobal => AppFlowState::HelpSearchingGlobal,
-            AppFlowState::Comments => AppFlowState::HelpComments,
-            AppFlowState::SearchingComments => AppFlowState::HelpSearchingComments,
-            AppFlowState::Article => AppFlowState::HelpArticle,
-            AppFlowState::SearchingArticle => AppFlowState::HelpSearchingArticle,
-            AppFlowState::HelpList => AppFlowState::List,
-            AppFlowState::HelpSearchingList => AppFlowState::SearchingList,
-            AppFlowState::HelpSearchingGlobal => AppFlowState::SearchingGlobal,
-            AppFlowState::HelpComments => AppFlowState::Comments,
-            AppFlowState::HelpSearchingComments => AppFlowState::SearchingComments,
-            AppFlowState::HelpArticle => AppFlowState::Article,
-            AppFlowState::HelpSearchingArticle => AppFlowState::SearchingArticle,
-            AppFlowState::Quitting => AppFlowState::Quitting,
-        };
+        if !self.quitting {
+            self.help_visible = !self.help_visible;
+        }
         self.needs_redraw = true;
     }
 
     pub fn return_to_list(&mut self) {
-        self.flow = AppFlowState::List;
+        self.view = View::List;
+        self.search_mode = None;
+        self.help_visible = false;
         self.image_lightbox_open = false;
         self.clear_lightbox_protocols();
         self.link_picker_open = false;
@@ -2437,33 +2363,32 @@ impl App {
     }
 
     pub fn enter_comments_view(&mut self) {
-        self.flow = AppFlowState::Comments;
+        self.view = View::Comments;
+        self.search_mode = None;
+        self.help_visible = false;
         self.needs_redraw = true;
     }
 
     pub fn request_quit(&mut self) {
-        self.flow = AppFlowState::Quitting;
+        self.quitting = true;
         self.needs_redraw = true;
     }
 
     #[must_use]
     pub fn mode(&self) -> UiMode {
-        match self.flow {
-            AppFlowState::List => UiMode::List,
-            AppFlowState::Comments => UiMode::Comments,
-            AppFlowState::Article => UiMode::Article,
-            AppFlowState::SearchingList
-            | AppFlowState::SearchingGlobal
-            | AppFlowState::SearchingComments
-            | AppFlowState::SearchingArticle => UiMode::Search,
-            AppFlowState::HelpList
-            | AppFlowState::HelpSearchingList
-            | AppFlowState::HelpSearchingGlobal
-            | AppFlowState::HelpComments
-            | AppFlowState::HelpSearchingComments
-            | AppFlowState::HelpArticle
-            | AppFlowState::HelpSearchingArticle => UiMode::Help,
-            AppFlowState::Quitting => UiMode::List,
+        if self.quitting {
+            return UiMode::List;
+        }
+        if self.help_visible {
+            return UiMode::Help;
+        }
+        if self.search_mode.is_some() {
+            return UiMode::Search;
+        }
+        match self.view {
+            View::List => UiMode::List,
+            View::Comments => UiMode::Comments,
+            View::Article => UiMode::Article,
         }
     }
 
@@ -3301,12 +3226,12 @@ mod tests {
         app.nav_mode = NavMode::Infinite;
         app.stories = vec![story("1", Feed::Hottest, "first")];
 
-        app.global_search_view = true;
+        app.list_source = super::ListSource::GlobalSearch;
         app.global_search_results = vec![story("2", Feed::HnTop, "search hit")];
         assert!(!app.needs_more_stories());
         assert!(!app.should_preload_next_page(20));
 
-        app.global_search_view = false;
+        app.list_source = super::ListSource::Feed;
         app.feed = Feed::Rss;
         assert!(!app.needs_more_stories());
         assert!(!app.should_preload_next_page(20));
@@ -3563,19 +3488,54 @@ mod tests {
 
         // Enter global search -> saves feed_selected = 2
         app.begin_global_search_fetch("rust".to_string());
-        assert!(app.global_search_view);
-        assert!(!app.bookmarks_view);
+        assert!(app.is_global_search_view());
+        assert!(!app.is_bookmarks_view());
+        assert_eq!(app.list_source, super::ListSource::GlobalSearch);
         assert_eq!(app.feed_selection(), 2);
 
         // Toggle bookmarks while in global search -> exits global search and preserves feed_selected = 2
         assert!(app.toggle_bookmarks_view());
-        assert!(app.bookmarks_view);
-        assert!(!app.global_search_view);
+        assert!(app.is_bookmarks_view());
+        assert!(!app.is_global_search_view());
+        assert_eq!(app.list_source, super::ListSource::Bookmarks);
         assert_eq!(app.feed_selection(), 2);
 
         // Exit bookmarks -> restores selected = 2
         assert!(!app.toggle_bookmarks_view());
+        assert_eq!(app.list_source, super::ListSource::Feed);
         assert_eq!(app.selected, 2);
+    }
+
+    #[test]
+    fn overlay_precedence_and_orthogonal_help_preserve_search_state() {
+        let mut app = App::new();
+        app.begin_article(Feed::Hottest, "a1".to_string(), "Article".to_string());
+        app.article_images.push(crate::api::ArticleImage {
+            url: "https://example.com/a.png".to_string(),
+            alt: String::new(),
+        });
+        assert_eq!(app.active_overlay(), super::Overlay::None);
+
+        app.image_lightbox_open = true;
+        assert_eq!(app.active_overlay(), super::Overlay::ImageLightbox);
+
+        app.link_picker_open = true;
+        assert_eq!(app.active_overlay(), super::Overlay::LinkPicker);
+
+        app.toggle_help();
+        assert_eq!(app.active_overlay(), super::Overlay::Help);
+        app.toggle_help();
+        assert_eq!(app.active_overlay(), super::Overlay::LinkPicker);
+
+        app.return_to_list();
+        app.start_list_search();
+        assert!(app.is_search_mode());
+        app.toggle_help();
+        assert!(app.is_help_visible());
+        assert!(app.is_search_mode());
+        app.toggle_help();
+        assert!(!app.is_help_visible());
+        assert!(app.is_search_mode());
     }
 
     #[test]

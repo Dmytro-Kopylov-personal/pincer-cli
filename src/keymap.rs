@@ -105,15 +105,14 @@ impl Keymap {
 
     pub fn action_for(self, context: KeyContext, code: KeyCode) -> Option<KeyAction> {
         if context == KeyContext::Search {
-            return match self.preset {
-                KeymapPreset::Vim => Self::vim_action(context, code),
-                KeymapPreset::Plain => Self::plain_action(context, code),
-            };
+            return Self::common_action(context, code);
         }
-        Self::global_action(code).or_else(|| match self.preset {
-            KeymapPreset::Vim => Self::vim_action(context, code),
-            KeymapPreset::Plain => Self::plain_action(context, code),
-        })
+        Self::global_action(code)
+            .or_else(|| Self::common_action(context, code))
+            .or_else(|| match self.preset {
+                KeymapPreset::Vim => Self::vim_extra_action(context, code),
+                KeymapPreset::Plain => None,
+            })
     }
 
     fn global_action(code: KeyCode) -> Option<KeyAction> {
@@ -131,13 +130,14 @@ impl Keymap {
         }
     }
 
-    fn vim_action(context: KeyContext, code: KeyCode) -> Option<KeyAction> {
+    /// Context-specific bindings shared by both `Vim` and `Plain` presets.
+    fn common_action(context: KeyContext, code: KeyCode) -> Option<KeyAction> {
         match context {
             KeyContext::Article => match code {
-                KeyCode::Char('j') | KeyCode::Down => Some(KeyAction::MoveDown),
-                KeyCode::Char('k') | KeyCode::Up => Some(KeyAction::MoveUp),
-                KeyCode::Char('g') | KeyCode::Home => Some(KeyAction::JumpTop),
-                KeyCode::Char('G') | KeyCode::End => Some(KeyAction::JumpBottom),
+                KeyCode::Down => Some(KeyAction::MoveDown),
+                KeyCode::Up => Some(KeyAction::MoveUp),
+                KeyCode::Home => Some(KeyAction::JumpTop),
+                KeyCode::End => Some(KeyAction::JumpBottom),
                 KeyCode::Char('r') | KeyCode::F(5) => Some(KeyAction::Refresh),
                 KeyCode::PageDown | KeyCode::Char(' ') => Some(KeyAction::NextPage),
                 KeyCode::PageUp => Some(KeyAction::PrevPage),
@@ -155,22 +155,15 @@ impl Keymap {
                 _ => None,
             },
             KeyContext::List => match code {
-                KeyCode::Char('j') | KeyCode::Down => Some(KeyAction::MoveDown),
-                KeyCode::Char('k') | KeyCode::Up => Some(KeyAction::MoveUp),
-                KeyCode::Char('g') | KeyCode::Home => Some(KeyAction::JumpTop),
-                KeyCode::Char('G') | KeyCode::End => Some(KeyAction::JumpBottom),
+                KeyCode::Down => Some(KeyAction::MoveDown),
+                KeyCode::Up => Some(KeyAction::MoveUp),
+                KeyCode::Home => Some(KeyAction::JumpTop),
+                KeyCode::End => Some(KeyAction::JumpBottom),
                 KeyCode::Char('r') | KeyCode::F(5) => Some(KeyAction::Refresh),
-                KeyCode::Char(']') | KeyCode::PageDown => Some(KeyAction::NextPage),
-                KeyCode::Char('[') | KeyCode::PageUp => Some(KeyAction::PrevPage),
+                KeyCode::PageDown => Some(KeyAction::NextPage),
+                KeyCode::PageUp => Some(KeyAction::PrevPage),
                 KeyCode::Tab => Some(KeyAction::CycleFeed),
-                KeyCode::Char('1') => Some(KeyAction::SelectFeed(0)),
-                KeyCode::Char('2') => Some(KeyAction::SelectFeed(1)),
-                KeyCode::Char('3') => Some(KeyAction::SelectFeed(2)),
-                KeyCode::Char('4') => Some(KeyAction::SelectFeed(3)),
-                KeyCode::Char('5') => Some(KeyAction::SelectFeed(4)),
-                KeyCode::Char('6') => Some(KeyAction::SelectFeed(5)),
-                KeyCode::Char('7') => Some(KeyAction::SelectFeed(6)),
-                KeyCode::Char('8') => Some(KeyAction::SelectFeed(7)),
+                KeyCode::Char(c @ '1'..='8') => Some(KeyAction::SelectFeed((c as u8) - b'1')),
                 KeyCode::Char('u') => Some(KeyAction::ToggleHideRead),
                 KeyCode::Char('s') => Some(KeyAction::ToggleBookmark),
                 KeyCode::Char('B') => Some(KeyAction::ToggleBookmarksView),
@@ -185,12 +178,12 @@ impl Keymap {
                 _ => None,
             },
             KeyContext::Comments => match code {
-                KeyCode::Char('j') | KeyCode::Down => Some(KeyAction::MoveDown),
-                KeyCode::Char('k') | KeyCode::Up => Some(KeyAction::MoveUp),
-                KeyCode::Char('g') | KeyCode::Home => Some(KeyAction::JumpTop),
-                KeyCode::Char('G') | KeyCode::End => Some(KeyAction::JumpBottom),
-                KeyCode::Char(']') | KeyCode::PageDown => Some(KeyAction::NextPage),
-                KeyCode::Char('[') | KeyCode::PageUp => Some(KeyAction::PrevPage),
+                KeyCode::Down => Some(KeyAction::MoveDown),
+                KeyCode::Up => Some(KeyAction::MoveUp),
+                KeyCode::Home => Some(KeyAction::JumpTop),
+                KeyCode::End => Some(KeyAction::JumpBottom),
+                KeyCode::PageDown => Some(KeyAction::NextPage),
+                KeyCode::PageUp => Some(KeyAction::PrevPage),
                 KeyCode::Char('r') | KeyCode::F(5) => Some(KeyAction::Refresh),
                 KeyCode::Char('c') => Some(KeyAction::OpenCommentPermalink),
                 KeyCode::Char('z') => Some(KeyAction::ToggleCommentCollapse),
@@ -206,78 +199,26 @@ impl Keymap {
         }
     }
 
-    fn plain_action(context: KeyContext, code: KeyCode) -> Option<KeyAction> {
+    /// Additional Vim-style motion and paging bindings layered on top of `common_action`.
+    fn vim_extra_action(context: KeyContext, code: KeyCode) -> Option<KeyAction> {
         match context {
             KeyContext::Article => match code {
-                KeyCode::Down => Some(KeyAction::MoveDown),
-                KeyCode::Up => Some(KeyAction::MoveUp),
-                KeyCode::Home => Some(KeyAction::JumpTop),
-                KeyCode::End => Some(KeyAction::JumpBottom),
-                KeyCode::Char('r') | KeyCode::F(5) => Some(KeyAction::Refresh),
-                KeyCode::PageDown | KeyCode::Char(' ') => Some(KeyAction::NextPage),
-                KeyCode::PageUp => Some(KeyAction::PrevPage),
-                KeyCode::Char('/') | KeyCode::F(3) => Some(KeyAction::StartSearch),
-                KeyCode::Char('n') | KeyCode::F(4) => Some(KeyAction::NextMatch),
-                KeyCode::Char('i') => Some(KeyAction::ToggleImageLightbox),
-                KeyCode::Char('I') => Some(KeyAction::ToggleImages),
-                KeyCode::Char('L') => Some(KeyAction::OpenLinkPicker),
+                KeyCode::Char('j') => Some(KeyAction::MoveDown),
+                KeyCode::Char('k') => Some(KeyAction::MoveUp),
+                KeyCode::Char('g') => Some(KeyAction::JumpTop),
+                KeyCode::Char('G') => Some(KeyAction::JumpBottom),
                 _ => None,
             },
-            KeyContext::Search => match code {
-                KeyCode::Esc => Some(KeyAction::SearchCancel),
-                KeyCode::Enter => Some(KeyAction::SearchApply),
-                KeyCode::Backspace => Some(KeyAction::SearchBackspace),
+            KeyContext::List | KeyContext::Comments => match code {
+                KeyCode::Char('j') => Some(KeyAction::MoveDown),
+                KeyCode::Char('k') => Some(KeyAction::MoveUp),
+                KeyCode::Char('g') => Some(KeyAction::JumpTop),
+                KeyCode::Char('G') => Some(KeyAction::JumpBottom),
+                KeyCode::Char(']') => Some(KeyAction::NextPage),
+                KeyCode::Char('[') => Some(KeyAction::PrevPage),
                 _ => None,
             },
-            KeyContext::List => match code {
-                KeyCode::Down => Some(KeyAction::MoveDown),
-                KeyCode::Up => Some(KeyAction::MoveUp),
-                KeyCode::Home => Some(KeyAction::JumpTop),
-                KeyCode::End => Some(KeyAction::JumpBottom),
-                KeyCode::Char('r') | KeyCode::F(5) => Some(KeyAction::Refresh),
-                KeyCode::PageDown => Some(KeyAction::NextPage),
-                KeyCode::PageUp => Some(KeyAction::PrevPage),
-                KeyCode::Tab => Some(KeyAction::CycleFeed),
-                KeyCode::Char('1') => Some(KeyAction::SelectFeed(0)),
-                KeyCode::Char('2') => Some(KeyAction::SelectFeed(1)),
-                KeyCode::Char('3') => Some(KeyAction::SelectFeed(2)),
-                KeyCode::Char('4') => Some(KeyAction::SelectFeed(3)),
-                KeyCode::Char('5') => Some(KeyAction::SelectFeed(4)),
-                KeyCode::Char('6') => Some(KeyAction::SelectFeed(5)),
-                KeyCode::Char('7') => Some(KeyAction::SelectFeed(6)),
-                KeyCode::Char('8') => Some(KeyAction::SelectFeed(7)),
-                KeyCode::Char('u') => Some(KeyAction::ToggleHideRead),
-                KeyCode::Char('s') => Some(KeyAction::ToggleBookmark),
-                KeyCode::Char('B') => Some(KeyAction::ToggleBookmarksView),
-                KeyCode::Char('v') => Some(KeyAction::ToggleDensity),
-                KeyCode::Char('w') => Some(KeyAction::ToggleSplitPane),
-                KeyCode::Char('}') => Some(KeyAction::PreviewScrollDown),
-                KeyCode::Char('{') => Some(KeyAction::PreviewScrollUp),
-                KeyCode::Char('S') => Some(KeyAction::StartGlobalSearch),
-                KeyCode::Char('/') | KeyCode::F(3) => Some(KeyAction::StartSearch),
-                KeyCode::Enter => Some(KeyAction::OpenComments),
-                KeyCode::Char('a') => Some(KeyAction::OpenArticle),
-                _ => None,
-            },
-            KeyContext::Comments => match code {
-                KeyCode::Down => Some(KeyAction::MoveDown),
-                KeyCode::Up => Some(KeyAction::MoveUp),
-                KeyCode::Home => Some(KeyAction::JumpTop),
-                KeyCode::End => Some(KeyAction::JumpBottom),
-                KeyCode::PageDown => Some(KeyAction::NextPage),
-                KeyCode::PageUp => Some(KeyAction::PrevPage),
-                KeyCode::Char('r') | KeyCode::F(5) => Some(KeyAction::Refresh),
-                KeyCode::Char('c') => Some(KeyAction::OpenCommentPermalink),
-                KeyCode::Char('z') => Some(KeyAction::ToggleCommentCollapse),
-                KeyCode::Char('J') => Some(KeyAction::NextRootComment),
-                KeyCode::Char('K') => Some(KeyAction::PrevRootComment),
-                KeyCode::Char('P') => Some(KeyAction::ParentComment),
-                KeyCode::Char('/') | KeyCode::F(3) => Some(KeyAction::StartSearch),
-                KeyCode::Char('n') | KeyCode::F(4) => Some(KeyAction::NextMatch),
-                KeyCode::Char('H') => Some(KeyAction::NextHighScore),
-                KeyCode::Char('L') => Some(KeyAction::OpenLinkPicker),
-                _ => None,
-            },
+            KeyContext::Search => None,
         }
     }
 }

@@ -4,7 +4,9 @@ use crate::api::{
 };
 use crate::state::{read_bounded_file, validated_home_dir, write_atomic};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::OnceLock;
@@ -116,6 +118,136 @@ fn prune_cache_dir(dir: &Path, max_files: usize, max_total_bytes: u64) {
 }
 
 // ---------------------------------------------------------------------------
+// Generic bounded in-memory cache (entry cap + optional byte budget)
+// ---------------------------------------------------------------------------
+
+/// Recency-ordered bounded cache that evicts the oldest entries whenever
+/// either the entry count exceeds `max_entries` or (when configured) total
+/// estimated memory exceeds `max_bytes`.
+#[derive(Debug, Clone)]
+pub struct BoundedCache<K, V> {
+    map: HashMap<K, V>,
+    order: VecDeque<K>,
+    max_entries: usize,
+    max_bytes: Option<usize>,
+    size_fn: Option<fn(&V) -> usize>,
+    total_bytes: usize,
+}
+
+impl<K, V> BoundedCache<K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    #[must_use]
+    pub fn new(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+            max_bytes: None,
+            size_fn: None,
+            total_bytes: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn with_byte_budget(
+        max_entries: usize,
+        max_bytes: usize,
+        size_fn: fn(&V) -> usize,
+    ) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+            max_bytes: Some(max_bytes),
+            size_fn: Some(size_fn),
+            total_bytes: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, key: &K) -> Option<&V> {
+        self.map.get(key)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn insert(&mut self, key: K, value: V) {
+        let entry_bytes = self.size_fn.map_or(0, |f| f(&value));
+        if let Some(prev) = self.map.remove(&key) {
+            if let Some(f) = self.size_fn {
+                self.total_bytes = self.total_bytes.saturating_sub(f(&prev));
+            }
+            self.order.retain(|existing| existing != &key);
+        }
+        if let Some(limit) = self.max_bytes {
+            if entry_bytes > limit {
+                return;
+            }
+        }
+        self.map.insert(key.clone(), value);
+        self.order.push_back(key);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.evict_excess();
+    }
+
+    pub fn remove(&mut self, key: &K) -> Option<V> {
+        let removed = self.map.remove(key)?;
+        if let Some(f) = self.size_fn {
+            self.total_bytes = self.total_bytes.saturating_sub(f(&removed));
+        }
+        self.order.retain(|existing| existing != key);
+        Some(removed)
+    }
+
+    pub fn retain(&mut self, mut predicate: impl FnMut(&K, &V) -> bool) {
+        let size_fn = self.size_fn;
+        let mut kept_bytes = 0usize;
+        self.map.retain(|k, v| {
+            let keep = predicate(k, v);
+            if keep {
+                if let Some(f) = size_fn {
+                    kept_bytes = kept_bytes.saturating_add(f(v));
+                }
+            }
+            keep
+        });
+        self.total_bytes = kept_bytes;
+        let map = &self.map;
+        self.order.retain(|k| map.contains_key(k));
+    }
+
+    fn evict_excess(&mut self) {
+        while self.order.len() > self.max_entries
+            || self.max_bytes.is_some_and(|limit| self.total_bytes > limit)
+        {
+            let Some(evicted) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(old) = self.map.remove(&evicted) {
+                if let Some(f) = self.size_fn {
+                    self.total_bytes = self.total_bytes.saturating_sub(f(&old));
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Cached value wrapper
 // ---------------------------------------------------------------------------
 
@@ -174,14 +306,7 @@ fn comments_cache_path(feed: Feed, short_id: &str) -> anyhow::Result<PathBuf> {
         anyhow::bail!("invalid story id for disk cache");
     }
     let dir = cache_dir()?;
-    // Source-level, not feed-level: Hottest and Newest share the same story and
-    // therefore the same in-memory cache entry.
-    let source = match feed.source() {
-        Some(crate::api::Source::Lobsters) => "lobsters",
-        Some(crate::api::Source::HackerNews) => "hn",
-        Some(crate::api::Source::Rss) => "rss",
-        None => "all",
-    };
+    let source = feed.concrete().map_or("all", |c| c.source_key());
     Ok(dir.join(format!("comments_{source}_{short_id}.json")))
 }
 
@@ -381,5 +506,36 @@ mod tests {
             super::CachedStories::with_age(Vec::new(), std::time::Duration::from_secs(600));
         assert!(!expired.is_fresh());
         assert!(expired.is_expired());
+    }
+
+    #[test]
+    fn bounded_cache_evicts_oldest_promotes_updates_and_enforces_byte_budget() {
+        let mut cache = super::BoundedCache::new(2);
+        cache.insert("a", 1);
+        cache.insert("b", 2);
+        // Re-inserting "a" promotes it ahead of "b".
+        cache.insert("a", 10);
+        cache.insert("c", 3);
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.get(&"a"), Some(&10));
+        assert_eq!(cache.get(&"b"), None);
+        assert_eq!(cache.get(&"c"), Some(&3));
+
+        cache.retain(|k, _| *k == "c");
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.get(&"c"), Some(&3));
+
+        let mut sized = super::BoundedCache::<&str, Vec<u8>>::with_byte_budget(10, 10, Vec::len);
+        sized.insert("k1", vec![0; 6]);
+        sized.insert("k2", vec![0; 6]);
+        // Budget is 10 bytes, so k1 must be evicted to fit k2.
+        assert_eq!(sized.get(&"k1"), None);
+        assert_eq!(sized.get(&"k2").map(Vec::len), Some(6));
+        assert_eq!(sized.total_bytes(), 6);
+        // Single item larger than budget is rejected without evicting valid items.
+        sized.insert("huge", vec![0; 20]);
+        assert_eq!(sized.get(&"huge"), None);
+        assert_eq!(sized.get(&"k2").map(Vec::len), Some(6));
+        assert_eq!(sized.total_bytes(), 6);
     }
 }
